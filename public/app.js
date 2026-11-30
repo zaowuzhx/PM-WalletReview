@@ -1,5 +1,6 @@
 import { loadReport } from "./api.js";
 import { computeReport, marketDomain, parseAddress, tradesAboveNotional, tradesWithinDays } from "./metrics.js";
+import { COPY_DELAY_SECONDS, COPY_WINDOW_SECONDS } from "./slippage.js";
 
 const form = document.querySelector("#search");
 const input = document.querySelector("#address");
@@ -625,6 +626,83 @@ function expectationHead() {
   return `<span class="with-hint">期望<button type="button" class="hint" aria-expanded="false" aria-label="期望说明">?<span class="hint-pop">${EXPECTATION_HINT}</span></button></span>`;
 }
 
+function formatSlip(value) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  const body = priceDigits.format(Math.abs(value));
+  if (value > 0) return `+$${body}`;
+  if (value < 0) return `−$${body}`;
+  return `$${body}`;
+}
+
+function slipClass(value) {
+  if (value == null || !Number.isFinite(value) || Math.abs(value) < 5e-5) return "";
+  return value > 0 ? "worse" : "better";
+}
+
+const slipRate = new Intl.NumberFormat("zh-CN", {
+  style: "percent",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+  signDisplay: "exceptZero",
+});
+
+function formatSlipRate(value) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  return slipRate.format(value);
+}
+
+function renderCopySlippage(stats) {
+  const copy = stats.copy;
+  if (!copy) return "";
+  const intro = `按对方每一笔成交估算：晚 ${COPY_DELAY_SECONDS} 秒，用相同的美元金额，在随后 ${COPY_WINDOW_SECONDS} 秒内去吃同一结果代币、同一方向的市场成交。买入只吃之后的主动买入，卖出只吃之后的主动卖出，按时间把金额凑满；同一代币上更早的跟单先占用这些成交。滑点是你的成交均价相对对方价格的差，滑点百分比是这个差除以对方价格。正数表示你更差：买得更贵，或卖得更便宜。中位数、分位和折合金额只统计这 ${COPY_WINDOW_SECONDS} 秒内金额能全部跟满的成交。窗口里金额不够的记为没跟满，不拿最后一笔价格充数。成交流太长、没有读到这一段的，单独计为未读到。对方当时是挂单还是吃单，这里都不区分，一律按你用市价去吃。这个数是下限，你自己的单还会再吃掉一截深度。`;
+  if (!copy.attempted) {
+    return `
+      <article class="panel wide" id="copy-slippage">
+        <header><h3>跟单滑点</h3><p>${intro}</p></header>
+        <p class="empty">这批成交里没有可以估算的跟单。</p>
+      </article>
+    `;
+  }
+  const shortfall = copy.partial + copy.miss;
+  const shortfallUsdc = copy.partialUsdc + copy.missUsdc;
+  const sides = [
+    copy.buyCount ? `跟买中位数 ${formatSlip(copy.buyMedian)}，${formatSlipRate(copy.buyMedianRate)}（${copy.buyCount.toLocaleString("zh-CN")} 笔）` : "",
+    copy.sellCount ? `跟卖中位数 ${formatSlip(copy.sellMedian)}，${formatSlipRate(copy.sellMedianRate)}（${copy.sellCount.toLocaleString("zh-CN")} 笔）` : "",
+  ].filter(Boolean);
+  return `
+    <article class="panel wide" id="copy-slippage">
+      <header><h3>跟单滑点</h3><p>${intro}</p></header>
+      <div class="split three">
+        <div>
+          <span class="label">中位数</span>
+          <strong class="num ${slipClass(copy.median)}">${formatSlip(copy.median)}</strong>
+          <p class="slip-rate ${slipClass(copy.medianRate)}">${formatSlipRate(copy.medianRate)}</p>
+          <p class="muted">跟满 ${copy.filled.toLocaleString("zh-CN")} 笔</p>
+        </div>
+        <div>
+          <span class="label">75 分位</span>
+          <strong class="num ${slipClass(copy.p75)}">${formatSlip(copy.p75)}</strong>
+          <p class="slip-rate ${slipClass(copy.p75Rate)}">${formatSlipRate(copy.p75Rate)}</p>
+          <p class="muted">金额加权 ${formatSlip(copy.weighted)}，${formatSlipRate(copy.weightedRate)}</p>
+        </div>
+        <div>
+          <span class="label">90 分位</span>
+          <strong class="num ${slipClass(copy.p90)}">${formatSlip(copy.p90)}</strong>
+          <p class="slip-rate ${slipClass(copy.p90Rate)}">${formatSlipRate(copy.p90Rate)}</p>
+          <p class="muted">${copy.filled ? `折合 ${money.format(copy.cost)}` : "没有全部跟满的成交"}</p>
+        </div>
+      </div>
+      <ul class="fine">
+        <li>跟满 ${copy.filled.toLocaleString("zh-CN")} 笔，金额 ${money.format(copy.filledUsdc)}，占尝试金额 ${copy.attemptedUsdc > 0 ? percent.format(copy.filledUsdc / copy.attemptedUsdc) : "—"}</li>
+        ${copy.filled ? `<li>滑点折合 ${money.format(copy.cost)}，占跟满金额 ${percent.format(copy.cost / copy.filledUsdc)}</li>` : ""}
+        <li>没跟满 ${shortfall.toLocaleString("zh-CN")} 笔，金额 ${money.format(shortfallUsdc)}${copy.partial ? `。其中 ${copy.partial.toLocaleString("zh-CN")} 笔只成交了一部分，已成交 ${money.format(copy.partialFilledUsdc)}，没有计入上面的滑点` : ""}</li>
+        ${copy.unread ? `<li>未读到 ${copy.unread.toLocaleString("zh-CN")} 笔，金额 ${money.format(copy.unreadUsdc)}。这些市场的成交流太长，没有读到下单后的 ${COPY_WINDOW_SECONDS} 秒</li>` : ""}
+        ${sides.length ? `<li>${sides.join("，")}</li>` : ""}
+      </ul>
+    </article>
+  `;
+}
+
 function renderPriceBuckets(stats) {
   const rows = stats.priceBuckets || [];
   return `
@@ -804,7 +882,9 @@ function render(data, full, view, domain, scroll) {
         <p class="address"><a href="https://polymarket.com/profile/${data.address}" target="_blank" rel="noreferrer">${data.address}</a></p>
         <div class="cache-line">
           <p>${data.fromCache
-            ? `本地缓存 · 查询于 ${clock.format(data.cachedAt)}，这次没有重新请求`
+            ? data.tapeFetched
+              ? `本地缓存 · 成交查询于 ${clock.format(data.cachedAt)}，这次补上了跟单滑点`
+              : `本地缓存 · 查询于 ${clock.format(data.cachedAt)}，这次没有重新请求`
             : data.saved
               ? "已保存在这个浏览器，再次查询这个地址会直接使用"
               : "这次没能写入本地缓存"}</p>
@@ -914,6 +994,8 @@ function render(data, full, view, domain, scroll) {
         <strong class="num hero">${stats.avgBuyAmount == null ? "—" : money.format(stats.avgBuyAmount)}</strong>
         <p class="muted">每一笔买入的平均成交额</p>
       </article>
+
+      ${renderCopySlippage(stats)}
     </section>
 
     ${renderPriceBuckets(stats)}
@@ -928,6 +1010,7 @@ function render(data, full, view, domain, scroll) {
       <summary>统计口径</summary>
       <ol>
         <li>除注册日期外，只使用该地址最近 5,000 笔成交，包含挂单成交。更早的成交不参与其他统计。</li>
+        <li>跟单滑点按每一笔成交单独估算。跟单比对方晚 ${COPY_DELAY_SECONDS} 秒，金额等于对方这笔的价格 × 份额：买入是花这么多美元，卖出是卖到收回这么多美元。用来成交的是该结果代币在这之后 ${COPY_WINDOW_SECONDS} 秒内、吃单方向相同的市场成交，按时间凑满金额。同一代币上按对方成交时间先后占用这些成交，先到的先用。时间只到秒，正好晚 ${COPY_DELAY_SECONDS} 秒的成交不算，再晚的才算。滑点 = 你的均价 − 对方价格；卖出时反过来。滑点百分比 = 滑点 ÷ 对方价格。正数表示你更差。中位数、75 分位、90 分位按跟满的笔数插值。金额加权用对方这笔的成交额当权重。折合金额 = 滑点 × 你成交到的份额，只加总全部跟满的成交。窗口内金额不够，或一笔都没吃到，都算没跟满，不进入滑点。某个市场的成交流在限定页数内没有读到这笔之后的窗口，算未读到。挂单成交和吃单成交用同一套算法。领域、时间和金额筛选会把没选中的成交从这次估算里拿掉；金额筛选本身不含卖出。</li>
         <li>市场按 condition 计算。一场比赛拆成胜、平、负时，会计成三个市场。</li>
         <li>领域只取 Gamma 事件上的标签，并且只分成五类。政治包含政治、国际、地缘政治、选举；加密、天气、体育各自单独一类。其余都归入其他。不使用市场自己的标签。</li>
         <li>市场领域上面的标签，或领域栏里的一行，都可以多选。页头的成交、市场、时间范围，以及下面的买入、持仓、盈亏、价格分布、金额分布和前十名，都只重算所选领域。盈利占比和成交占比的分母换成所选领域自己的合计。再点一次移出该领域，点「全部」回到全部领域。注册日期不随领域变化。领域栏本身始终按全部领域计算。</li>

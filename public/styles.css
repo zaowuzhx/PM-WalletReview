@@ -463,8 +463,8 @@ button.hint[aria-expanded="true"] .hint-pop { display: block; }
 .metrics .wide { grid-column: 1 / -1; }
 
 .num.date { font-size: 28px; }
-.num.pos, .figure.pos { color: var(--buy); }
-.num.neg, .figure.neg { color: var(--sell); }
+.num.pos, .figure.pos, .num.better { color: var(--buy); }
+.num.neg, .figure.neg, .num.worse { color: var(--sell); }
 
 .split.three { grid-template-columns: 1fr 1fr 1fr; }
 
@@ -515,6 +515,9 @@ button.hint[aria-expanded="true"] .hint-pop { display: block; }
 }
 
 .split .num { font-size: 42px; line-height: 1; }
+.slip-rate { margin: 6px 0 0; font-size: 18px; font-variant-numeric: tabular-nums; }
+.slip-rate.worse { color: var(--sell); }
+.slip-rate.better { color: var(--buy); }
 .split .num.date { font-size: 28px; line-height: 1.2; }
 .split em { margin-left: 6px; font-style: normal; color: var(--muted); }
 .split p { margin: 6px 0 0; }

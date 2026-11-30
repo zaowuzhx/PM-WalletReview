@@ -1,3 +1,5 @@
+import { summarizeCopies } from "./slippage.js";
+
 const DOMAIN_BY_SLUG = {
   politics: "政治",
   elections: "政治",
@@ -515,6 +517,7 @@ export function computeReport(trades, marketInfo) {
     outcome: trade.outcome || "",
     slug: trade.slug || "",
     eventSlug: trade.eventSlug || "",
+    copy: trade.copy || null,
   })).filter((trade) => trade.conditionId && trade.size > 0 && (trade.side === "BUY" || trade.side === "SELL"));
 
   const sideRank = { BUY: 0, SELL: 1 };
@@ -689,5 +692,6 @@ export function computeReport(trades, marketInfo) {
       unknown,
     },
     performance,
+    copy: summarizeCopies(rows),
   };
 }

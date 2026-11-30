@@ -1,7 +1,10 @@
 import { readReport, writeReport } from "./cache.js";
 import { domainForMarket, domainFromTags, parseTime, resolvedOutcome, settlementOf } from "./metrics.js";
+import { COPY_DELAY_SECONDS, COPY_VERSION, COPY_WINDOW_SECONDS, simulateCopies } from "./slippage.js";
 
 const TRADE_LIMIT = 5000;
+const TAPE_MAX_PAGES = 20;
+const TAPE_CONCURRENCY = 4;
 const DATA_API = "https://data-api.polymarket.com";
 const GAMMA_API = "https://gamma-api.polymarket.com";
 
@@ -163,6 +166,103 @@ function profileFrom(trades) {
   return { name: top(names), pseudonym: top(pseudonyms) };
 }
 
+async function fetchTape(conditionId, earliest, latest, signal) {
+  const prints = [];
+  let cursor = "";
+  const seen = new Set();
+  let oldest = null;
+  let complete = false;
+  for (let page = 0; page < TAPE_MAX_PAGES; page += 1) {
+    const url = new URL("/v2/trades", DATA_API);
+    url.searchParams.set("condition", conditionId);
+    url.searchParams.set("taker_only", "true");
+    url.searchParams.set("limit", "1000");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const body = await fetchJson(url, signal);
+    const rows = Array.isArray(body?.data) ? body.data : [];
+    if (rows.length === 0) {
+      complete = true;
+      break;
+    }
+    for (const row of rows) {
+      const timestamp = Number(row.timestamp);
+      if (!(timestamp >= earliest && timestamp <= latest)) continue;
+      const side = String(row.side || "").toUpperCase();
+      const price = Number(row.price);
+      const size = Number(row.size);
+      if (!(side === "BUY" || side === "SELL") || !(price > 0) || !(size > 0)) continue;
+      prints.push({
+        tokenId: String(row.token_id || ""),
+        side,
+        price,
+        size,
+        timestamp,
+      });
+    }
+    oldest = Number(rows[rows.length - 1].timestamp);
+    const next = body?.pagination?.next_cursor || "";
+    const passed = Number.isFinite(oldest) && oldest < earliest;
+    if (!body?.pagination?.has_more || !next || seen.has(next) || passed) {
+      complete = true;
+      break;
+    }
+    seen.add(next);
+    cursor = next;
+  }
+  prints.reverse();
+  return { prints, oldest, complete };
+}
+
+async function ensureCopySlippage(trades, onProgress, signal) {
+  const groups = new Map();
+  trades.forEach((trade, index) => {
+    const id = String(trade.conditionId || "");
+    if (!id) return;
+    const group = groups.get(id);
+    if (group) group.push(index);
+    else groups.set(id, [index]);
+  });
+  let done = 0;
+  const total = groups.size;
+  await mapPool([...groups.entries()], TAPE_CONCURRENCY, async ([conditionId, indexes]) => {
+    let minTime = Infinity;
+    let maxTime = -Infinity;
+    for (const index of indexes) {
+      const time = Number(trades[index].timestamp);
+      if (!Number.isFinite(time)) continue;
+      if (time < minTime) minTime = time;
+      if (time > maxTime) maxTime = time;
+    }
+    let tape = { prints: [], oldest: null, complete: true };
+    if (Number.isFinite(minTime)) {
+      try {
+        tape = await fetchTape(
+          conditionId,
+          minTime + COPY_DELAY_SECONDS + 1,
+          maxTime + COPY_DELAY_SECONDS + COPY_WINDOW_SECONDS,
+          signal,
+        );
+      } catch (error) {
+        if (signal?.aborted || error?.name === "AbortError") throw error;
+        if (!error.status) throw error;
+        tape = { prints: [], oldest: null, complete: false };
+      }
+    }
+    const inputs = indexes.map((index) => {
+      const trade = trades[index];
+      const time = Number(trade.timestamp);
+      const covered = tape.complete || (tape.oldest != null && Number.isFinite(time) && tape.oldest < time + COPY_DELAY_SECONDS + 1);
+      return { ...trade, covered };
+    });
+    const results = simulateCopies(inputs, tape.prints);
+    results.forEach((result, offset) => {
+      trades[indexes[offset]].copy = result;
+    });
+    done += 1;
+    onProgress?.(`正在估算跟单滑点 ${done.toLocaleString("zh-CN")} / ${total.toLocaleString("zh-CN")} 个市场`);
+  });
+}
+
 export async function loadReport(address, onProgress, signal, options = {}) {
   if (!options.refresh) {
     const cached = await readReport(address);
@@ -180,12 +280,24 @@ export async function loadReport(address, onProgress, signal, options = {}) {
       if (missingResult && !warnings.some((item) => item.includes("市场结果"))) {
         warnings.push("缓存里还没有市场结果。点「重新获取」后，已结算市场会显示获胜结果。");
       }
+      let tapeFetched = false;
+      if (cached.copyVersion !== COPY_VERSION) {
+        onProgress?.("正在估算跟单滑点…");
+        await ensureCopySlippage(cached.trades, onProgress, signal);
+        cached.copyVersion = COPY_VERSION;
+        const saved = await writeReport(address, cached);
+        if (!saved && !warnings.some((item) => item.includes("本地缓存"))) {
+          warnings.push("这次的结果没能写入本地缓存。");
+        }
+        tapeFetched = true;
+      }
       return {
         ...cached,
         warnings,
         createdAt,
         marketInfo: new Map(cached.marketInfo),
         fromCache: true,
+        tapeFetched,
         saved: true,
       };
     }
@@ -277,6 +389,21 @@ export async function loadReport(address, onProgress, signal, options = {}) {
   if (missing > 0) warnings.push(`${missing.toLocaleString("zh-CN")} 个市场没有查到结算资料，未计入「持有至结算」的分母。`);
   if (eventFailures > 0) warnings.push(`${eventFailures.toLocaleString("zh-CN")} 个事件的领域没有读到，这些市场计入「其他」。`);
 
+  const mappedTrades = trades.map((trade) => ({
+    conditionId: String(trade.condition_id || "").toLowerCase(),
+    tokenId: String(trade.token_id || ""),
+    side: trade.side,
+    size: trade.size,
+    price: trade.price,
+    timestamp: trade.timestamp,
+    title: trade.title,
+    outcome: trade.outcome,
+    slug: trade.slug || "",
+    eventSlug: trade.event_slug || "",
+  }));
+  onProgress?.("正在估算跟单滑点…");
+  await ensureCopySlippage(mappedTrades, onProgress, signal);
+
   const report = {
     address,
     name: profile.name,
@@ -287,18 +414,8 @@ export async function loadReport(address, onProgress, signal, options = {}) {
     from: timestamps.length ? Math.min(...timestamps) : null,
     to: timestamps.length ? Math.max(...timestamps) : null,
     warnings,
-    trades: trades.map((trade) => ({
-      conditionId: String(trade.condition_id || "").toLowerCase(),
-      tokenId: String(trade.token_id || ""),
-      side: trade.side,
-      size: trade.size,
-      price: trade.price,
-      timestamp: trade.timestamp,
-      title: trade.title,
-      outcome: trade.outcome,
-      slug: trade.slug || "",
-      eventSlug: trade.event_slug || "",
-    })),
+    copyVersion: COPY_VERSION,
+    trades: mappedTrades,
     marketInfo,
   };
   const cachedAt = Date.now();
