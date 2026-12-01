@@ -1,5 +1,5 @@
 import { loadReport } from "./api.js";
-import { computeReport, marketActivity, marketDomain, parseAddress, sharedMarketOverlap, tradesAboveNotional, tradesWithinDays } from "./metrics.js";
+import { combinePriceBuckets, computeReport, marketActivity, marketDomain, parseAddress, sharedMarketOverlap, tradesAboveNotional, tradesWithinDays } from "./metrics.js";
 import { COPY_DELAY_SECONDS, COPY_WINDOW_SECONDS } from "./slippage.js";
 
 const form = document.querySelector("#search");
@@ -31,6 +31,8 @@ let mode = "single";
 let currentData = null;
 let fullStats = null;
 let selectedDomains = [];
+let selectedPriceIndexes = [];
+let priceBucketStats = null;
 let minNotional = null;
 let maxNotional = null;
 let windowDays = null;
@@ -756,14 +758,53 @@ function renderCopySlippage(stats) {
   `;
 }
 
+function renderPriceMerge(rows) {
+  const chosen = selectedPriceIndexes.map((index) => rows[index]).filter(Boolean);
+  const hint = chosen.length === 0
+    ? "点下面的价格档可以多选。选中两档及以上后，在这里看合并后的金额、均价、占比、笔数、胜率和期望。"
+    : chosen.length === 1
+      ? `已选 ${chosen[0].label}。再选一档，就能把这几档合起来看。`
+      : `已选 ${chosen.map((row) => row.label).join("、")}。均价按份额加权。胜率按市场去重，同一市场落在多档里只算一次。占比的分母仍是全部买入金额。`;
+  const merged = chosen.length >= 2 ? combinePriceBuckets(chosen) : null;
+  return `
+    <div class="price-merge">
+      <div class="price-merge-title">
+        <p>${escapeHtml(hint)}</p>
+        ${chosen.length ? `<button type="button" data-price-clear>清除</button>` : ""}
+      </div>
+      ${merged ? `
+        <div class="split three">
+          <div>
+            <span class="label">买入金额</span>
+            <strong class="num date">${money.format(merged.usdc)}</strong>
+            <p class="muted">占比 ${percent.format(merged.share)} · ${merged.count.toLocaleString("zh-CN")} 笔</p>
+          </div>
+          <div>
+            <span class="label">均价</span>
+            <strong class="num date">${merged.avgPrice == null ? "—" : price.format(merged.avgPrice)}</strong>
+            <p class="muted">买入成交额 ÷ 买入份额</p>
+          </div>
+          <div>
+            <span class="label">胜率</span>
+            <strong class="num date">${formatBucketWin(merged)}</strong>
+            <p class="muted">期望 ${formatExpectation(merged.expectation)}</p>
+          </div>
+        </div>
+      ` : ""}
+    </div>
+  `;
+}
+
 function renderPriceBuckets(stats) {
   const rows = stats.priceBuckets || [];
+  const chosen = new Set(selectedPriceIndexes);
   return `
     <section class="panel" id="price-bands">
       <header>
         <h3>买入价格分布</h3>
-        <p>按每笔买入的价格分组，每 0.20 一档。小于 0.20 不含 0.20；之后每档含下限、不含上限，0.80–1.00 含 1.00。金额是价格 × 份额，占比的分母是当前范围内的全部买入金额。均价是该档买入成交额 ÷ 买入份额。胜率按市场算：这一档里有过买入、并且已经结束的市场里，赚钱的占多少。未结束不进分母。同一市场可以出现在多档。期望 = (1 − 均价) × 胜率 − 均价 × (1 − 胜率)，没有已结束市场时显示「—」。每个价格带再按其中最大的一笔买入分成五档，每 20% 一档，只统计这一档里的单笔买入。金额范围按整数显示。均额是该金额区间的买入金额合计 ÷ 笔数，占比的分母是这个价格带的买入笔数。正好等于 20% 分界的归入下一档。</p>
+        <p>按每笔买入的价格分组，每 0.20 一档。小于 0.20 不含 0.20；之后每档含下限、不含上限，0.80–1.00 含 1.00。金额是价格 × 份额，占比的分母是当前范围内的全部买入金额。均价是该档买入成交额 ÷ 买入份额。胜率按市场算：这一档里有过买入、并且已经结束的市场里，赚钱的占多少。未结束不进分母。同一市场可以出现在多档。期望 = (1 − 均价) × 胜率 − 均价 × (1 − 胜率)，没有已结束市场时显示「—」。点价格档可以多选。选中两档及以上时，上方按这些档合并：金额和笔数相加，均价按份额加权，占比的分母仍是全部买入金额，胜率按市场去重。每个价格带再按其中最大的一笔买入分成五档，每 20% 一档，只统计这一档里的单笔买入。金额范围按整数显示。均额是该金额区间的买入金额合计 ÷ 笔数，占比的分母是这个价格带的买入笔数。正好等于 20% 分界的归入下一档。金额分档不并入合并结果。</p>
       </header>
+      ${renderPriceMerge(rows)}
       <div class="price-row price-head">
         <span>价格</span>
         <span></span>
@@ -774,10 +815,10 @@ function renderPriceBuckets(stats) {
         <span>胜率</span>
         ${expectationHead()}
       </div>
-      ${rows.map((row) => `
-        <div class="price-band">
+      ${rows.map((row, index) => `
+        <div class="price-band${chosen.has(index) ? " is-picked" : ""}">
           <div class="price-row">
-            <span class="price-label">${escapeHtml(row.label)}</span>
+            <button type="button" class="price-pick" data-price-index="${index}" aria-pressed="${chosen.has(index) ? "true" : "false"}">${escapeHtml(row.label)}</button>
             <span class="bar-track"><span style="width:${Math.max(row.share * 100, row.usdc > 1e-8 ? 1.2 : 0)}%"></span></span>
             <span class="price-amount">${money.format(row.usdc)}</span>
             <span class="price-avg">${row.avgPrice == null ? "—" : price.format(row.avgPrice)}</span>
@@ -791,6 +832,18 @@ function renderPriceBuckets(stats) {
       `).join("")}
     </section>
   `;
+}
+
+function paintPriceBands() {
+  const host = report.querySelector("#price-bands");
+  if (!host || !priceBucketStats) return;
+  const open = [...host.querySelectorAll(".price-band")].map((band) => Boolean(band.querySelector("details")?.open));
+  host.outerHTML = renderPriceBuckets(priceBucketStats);
+  const next = report.querySelector("#price-bands");
+  [...next.querySelectorAll(".price-band")].forEach((band, index) => {
+    const details = band.querySelector("details");
+    if (details && open[index]) details.open = true;
+  });
 }
 
 function renderPriceAmountSplit(rows) {
@@ -907,6 +960,8 @@ function renderDomain(item, index, domains) {
 
 function render(data, full, view, domain, scroll) {
   const stats = view.stats;
+  priceBucketStats = stats;
+  selectedPriceIndexes = selectedPriceIndexes.filter((index) => index < (stats.priceBuckets || []).length);
   const hold = stats.holdToSettlement;
   currentCategories = full.categories;
   const ratio = hold.settled > 0 ? hold.qualified / hold.settled : null;
@@ -1067,7 +1122,7 @@ function render(data, full, view, domain, scroll) {
         <li>市场按 condition 计算。一场比赛拆成胜、平、负时，会计成三个市场。</li>
         <li>领域只取 Gamma 事件上的标签，并且只分成五类。政治包含政治、国际、地缘政治、选举；加密、天气、体育各自单独一类。其余都归入其他。不使用市场自己的标签。</li>
         <li>市场领域上面的标签，或领域栏里的一行，都可以多选。页头的成交、市场、时间范围，以及下面的买入、持仓、盈亏、价格分布、金额分布和前十名，都只重算所选领域。盈利占比和成交占比的分母换成所选领域自己的合计。再点一次移出该领域，点「全部」回到全部领域。注册日期不随领域变化。领域栏本身始终按全部领域计算。</li>
-        <li>买入价格分布只统计买入。价格每 0.20 一档：小于 0.20，然后 0.20–0.40、0.40–0.60，以此类推。正好等于分界价格时归入下一档，1.00 仍算在 0.80–1.00。金额是价格 × 份额，占比的分母是当前范围内全部买入金额。均价是该档买入成交额 ÷ 买入份额。胜率按市场算：这一档里有过买入的市场里，已结束且赚钱的占比。未结束不进分母。同一市场的买入落在多档时，每一档都计入。期望 = (1 − 均价) × 胜率 − 均价 × (1 − 胜率)。每个价格带再按其中最大的一笔买入分成五档，每 20% 一档。金额范围是该档的美元区间，均额是其中买入金额合计 ÷ 笔数，笔数占比的分母是这个价格带的买入笔数。正好等于 20%、40%、60%、80% 时归入下一档，最大的一笔留在 80–100%。胜率仍按市场算，同一市场的不同买入可以落在多个金额区间。金额分档的期望用这一档自己的均价和胜率。</li>
+        <li>买入价格分布只统计买入。价格每 0.20 一档：小于 0.20，然后 0.20–0.40、0.40–0.60，以此类推。正好等于分界价格时归入下一档，1.00 仍算在 0.80–1.00。金额是价格 × 份额，占比的分母是当前范围内全部买入金额。均价是该档买入成交额 ÷ 买入份额。胜率按市场算：这一档里有过买入的市场里，已结束且赚钱的占比。未结束不进分母。同一市场的买入落在多档时，每一档都计入。期望 = (1 − 均价) × 胜率 − 均价 × (1 − 胜率)。价格档可以多选。选中两档及以上后，金额和笔数相加，均价仍按份额加权，占比的分母仍是全部买入金额。胜率把这些档里出现过的市场并成一份，同一个市场只算一次。金额分档不并入这个结果。每个价格带再按其中最大的一笔买入分成五档，每 20% 一档。金额范围是该档的美元区间，均额是其中买入金额合计 ÷ 笔数，笔数占比的分母是这个价格带的买入笔数。正好等于 20%、40%、60%、80% 时归入下一档，最大的一笔留在 80–100%。胜率仍按市场算，同一市场的不同买入可以落在多个金额区间。金额分档的期望用这一档自己的均价和胜率。</li>
         <li>买入金额分布只统计买入，卖出不计入。市场按该市场全部买入合计，交易按每一笔买入。两张表各自用当前范围内的最大买入金额做 100%，每 20% 一档。正好等于 20%、40%、60%、80% 时归入下一档，最大的一笔留在 80–100%。没有买入的市场不计入市场数。均额是该区间买入金额合计 ÷ 市场数或笔数。胜率口径与价格分布相同。期望口径也相同，均价是该区间买入成交额 ÷ 买入份额。按市场时，市场只在自己的金额档里；按交易时，这一档里有过买入的市场计入该档。</li>
         <li>单笔买入可以填一个范围。只填左边表示大于该金额，只填右边表示小于该金额，两个都填表示大于左边并且小于右边。金额是价格 × 份额。卖出不计入，等于边界不算。清除或两边都留空后恢复全部成交。</li>
         <li>时间范围和金额筛选同一层。可选最近 30、60、90、180 天，从现在往前算，只保留这段时间里的成交。点「全部」取消时间限制。它和金额筛选可以一起用：先按时间留下成交，再按单笔买入范围筛选。已加载的成交如果盖不满所选天数，就只统计已有的部分。注册日期不随时间变化。</li>
@@ -1864,6 +1919,7 @@ async function analyze(raw, options = {}) {
   const keepMin = options.refresh && currentData?.address === address ? minNotional : null;
   const keepMax = options.refresh && currentData?.address === address ? maxNotional : null;
   const keepWindow = options.refresh && currentData?.address === address ? windowDays : null;
+  const keepPrices = options.refresh && currentData?.address === address ? selectedPriceIndexes : [];
   controller?.abort();
   controller = new AbortController();
   const signal = controller.signal;
@@ -1881,6 +1937,7 @@ async function analyze(raw, options = {}) {
     minNotional = keepMin;
     maxNotional = keepMax;
     windowDays = keepWindow;
+    selectedPriceIndexes = keepPrices;
     showStatus("");
     showView(true);
   } catch (error) {
@@ -1910,6 +1967,22 @@ report.addEventListener("click", (event) => {
     return;
   }
   report.querySelectorAll("button.hint[aria-expanded='true']").forEach((node) => node.setAttribute("aria-expanded", "false"));
+  const priceButton = event.target.closest("button[data-price-index]");
+  if (priceButton) {
+    const index = Number(priceButton.dataset.priceIndex);
+    if (!Number.isInteger(index)) return;
+    const next = new Set(selectedPriceIndexes);
+    if (next.has(index)) next.delete(index);
+    else next.add(index);
+    selectedPriceIndexes = [...next].sort((a, b) => a - b);
+    paintPriceBands();
+    return;
+  }
+  if (event.target.closest("[data-price-clear]")) {
+    selectedPriceIndexes = [];
+    paintPriceBands();
+    return;
+  }
   if (event.target.closest("[data-clear-min]")) {
     minNotional = null;
     maxNotional = null;

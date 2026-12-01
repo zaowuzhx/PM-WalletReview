@@ -122,11 +122,72 @@ export function buyPriceBuckets(trades, results) {
       avgPrice,
       share: total > DUST ? bucket.usdc / total : 0,
       amounts: shareBuckets(bucket.fills, results),
+      members: membersOf(bucket.ids, results),
       ...outcome,
       expectation: priceExpectation(avgPrice, outcome.winRate),
     });
   }
   return rows;
+}
+
+function membersOf(ids, results) {
+  const seen = new Set();
+  const members = [];
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const result = results?.get(id);
+    members.push({
+      id,
+      decided: Boolean(result?.decided),
+      win: Boolean(result?.decided && result?.win),
+    });
+  }
+  return members;
+}
+
+export function combinePriceBuckets(rows) {
+  let usdc = 0;
+  let count = 0;
+  let shares = 0;
+  let share = 0;
+  const seen = new Map();
+  const labels = [];
+  for (const row of rows) {
+    labels.push(row.label);
+    usdc += row.usdc || 0;
+    count += row.count || 0;
+    shares += row.shares || 0;
+    share += row.share || 0;
+    for (const member of row.members || []) {
+      if (!member?.id || seen.has(member.id)) continue;
+      seen.set(member.id, member);
+    }
+  }
+  let markets = 0;
+  let decided = 0;
+  let wins = 0;
+  for (const member of seen.values()) {
+    markets += 1;
+    if (!member.decided) continue;
+    decided += 1;
+    if (member.win) wins += 1;
+  }
+  const avgPrice = shares > DUST ? usdc / shares : null;
+  const winRate = decided > 0 ? wins / decided : null;
+  return {
+    labels,
+    usdc,
+    count,
+    shares,
+    avgPrice,
+    share,
+    markets,
+    decided,
+    wins,
+    winRate,
+    expectation: priceExpectation(avgPrice, winRate),
+  };
 }
 
 const AMOUNT_LABELS = ["0–20%", "20–40%", "40–60%", "60–80%", "80–100%"];

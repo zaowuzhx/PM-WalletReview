@@ -370,6 +370,48 @@ button.hint:hover .hint-pop,
 button.hint:focus-visible .hint-pop,
 button.hint[aria-expanded="true"] .hint-pop { display: block; }
 
+button.price-pick {
+  width: 100%;
+  height: auto;
+  padding: 4px 6px;
+  border-color: transparent;
+  font-size: 14px;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+button.price-pick[aria-pressed="true"] {
+  background: var(--ink);
+  color: #f7f3ea;
+  border-color: var(--ink);
+}
+
+.price-band.is-picked .price-row { background: #efe4d2; }
+
+.price-merge {
+  margin-top: 14px;
+  padding: 12px 12px 4px;
+  background: #f6f0e6;
+}
+
+.price-merge-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.price-merge-title p {
+  flex: 1 1 240px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.price-merge-title button { height: 32px; padding: 0 12px; }
+
+.price-merge .split { margin-top: 8px; margin-bottom: 8px; }
+
 .price-label { font-size: 14px; font-variant-numeric: tabular-nums; }
 
 .price-amount, .price-avg, .price-share, .price-count, .price-win, .price-edge {
@@ -710,7 +752,7 @@ button.hint[aria-expanded="true"] .hint-pop { display: block; }
   .bar-row.bar-head span:nth-child(-n+2) { display: none; }
   .bar-win { grid-column: 1 / -1; text-align: left; }
   .price-row { grid-template-columns: 1fr 1fr; }
-  .price-row:not(.price-head) .price-label { grid-column: 1 / -1; order: 1; }
+  .price-row:not(.price-head) .price-pick { grid-column: 1 / -1; order: 1; }
   .price-amount, .price-avg { order: 2; }
   .price-share, .price-count { order: 3; }
   .price-win, .price-edge { grid-column: 1 / -1; text-align: right; }

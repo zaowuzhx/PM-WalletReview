@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buyAmountBuckets,
   buyPriceBuckets,
+  combinePriceBuckets,
   priceExpectation,
   computeReport,
   domainForMarket,
@@ -112,6 +113,35 @@ test("buy amount is grouped by price in steps of 0.2", () => {
   const total = 1.9 + 2 + 2 + 4 + 1.2;
   assert.ok(Math.abs(rows.reduce((sum, row) => sum + row.usdc, 0) - total) < 1e-9);
   assert.ok(Math.abs(rows.reduce((sum, row) => sum + row.share, 0) - 1) < 1e-9);
+});
+
+test("combined price bands weight the average and count a market once", () => {
+  const rows = buyPriceBuckets([
+    { conditionId: "A", side: "BUY", price: 0.3, size: 10 },
+    { conditionId: "A", side: "BUY", price: 0.5, size: 10 },
+    { conditionId: "B", side: "BUY", price: 0.5, size: 10 },
+    { conditionId: "C", side: "BUY", price: 0.1, size: 20 },
+  ], new Map([
+    ["a", { decided: true, win: true }],
+    ["b", { decided: true, win: false }],
+    ["c", { decided: false, win: false }],
+  ]));
+  const byLabel = new Map(rows.map((row) => [row.label, row]));
+  const merged = combinePriceBuckets([byLabel.get("0.20–0.40"), byLabel.get("0.40–0.60")]);
+  assert.deepEqual(merged.labels, ["0.20–0.40", "0.40–0.60"]);
+  assert.equal(merged.count, 3);
+  assert.ok(Math.abs(merged.usdc - 13) < 1e-9);
+  assert.ok(Math.abs(merged.avgPrice - 13 / 30) < 1e-9);
+  assert.ok(Math.abs(merged.share - 13 / 15) < 1e-9);
+  assert.equal(merged.markets, 2);
+  assert.equal(merged.decided, 2);
+  assert.equal(merged.wins, 1);
+  assert.equal(merged.winRate, 0.5);
+  assert.ok(Math.abs(merged.expectation - (0.5 - 13 / 30)) < 1e-9);
+  const all = combinePriceBuckets([byLabel.get("小于 0.20"), byLabel.get("0.20–0.40"), byLabel.get("0.40–0.60")]);
+  assert.equal(all.markets, 3);
+  assert.equal(all.decided, 2);
+  assert.equal(all.wins, 1);
 });
 
 test("price band average is weighted by shares", () => {
