@@ -14,6 +14,11 @@
       <p class="lede">输入一个 Polymarket 地址，查看最近 5,000 笔成交里的领域分布、买卖、持有时长、买入成本和跟单滑点。</p>
     </header>
 
+    <div class="modes" role="tablist" aria-label="查看方式">
+      <button type="button" id="mode-single" role="tab" aria-selected="true" aria-controls="search">单个地址</button>
+      <button type="button" id="mode-compare" role="tab" aria-selected="false" aria-controls="compare">对比地址</button>
+    </div>
+
     <form id="search">
       <label for="address">地址</label>
       <div class="field">
@@ -26,8 +31,19 @@
       </div>
     </form>
 
+    <form id="compare" hidden>
+      <div id="compare-slots"></div>
+      <div class="form-row">
+        <button id="compare-example" type="button">示例地址填入空位</button>
+        <button id="compare-add" type="button">添加地址</button>
+        <button id="compare-submit" type="submit">对比</button>
+        <button id="compare-cancel" type="button" hidden>取消</button>
+      </div>
+    </form>
+
     <p id="status" class="status" role="status" hidden></p>
     <div id="report" hidden></div>
+    <div id="compare-report" hidden></div>
   </main>
   <script type="module" src="/app.js"></script>
 </body>

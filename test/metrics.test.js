@@ -6,6 +6,8 @@ import {
   priceExpectation,
   computeReport,
   domainForMarket,
+  marketActivity,
+  sharedMarketOverlap,
   tradesAboveNotional,
   tradesWithinDays,
   domainFromTags,
@@ -481,6 +483,34 @@ test("one domain recomputes its own profit and volume denominators", () => {
   assert.ok(Math.abs(perf.topVolume.reduce((sum, market) => sum + market.share, 0) - 1) < 1e-9);
   assert.ok(Math.abs(perf.topVolume[0].notional - 11) < 1e-9);
   assert.equal(marketDomain(info, "missing"), "");
+});
+
+test("shared markets are counted by union and by each address", () => {
+  const left = marketActivity([
+    { conditionId: "Shared", side: "BUY", size: 100, price: 0.4, title: "共同" },
+    { conditionId: "shared", side: "SELL", size: 20, price: 0.6 },
+    { conditionId: "only-left", side: "BUY", size: 50, price: 0.5 },
+    { conditionId: "skip", side: "HOLD", size: 10, price: 1 },
+  ]);
+  const right = marketActivity([
+    { conditionId: "shared", side: "BUY", size: 80, price: 0.3 },
+    { conditionId: "only-right", side: "BUY", size: 10, price: 0.9 },
+  ]);
+  const overlap = sharedMarketOverlap(left, right);
+  assert.equal(left.get("shared").notional, 52);
+  assert.equal(overlap.sharedCount, 1);
+  assert.equal(overlap.unionCount, 3);
+  assert.equal(overlap.countShare, 1 / 3);
+  assert.equal(overlap.leftCountShare, 1 / 2);
+  assert.equal(overlap.rightCountShare, 1 / 2);
+  assert.equal(overlap.sharedNotional, 76);
+  assert.equal(overlap.totalNotional, 110);
+  assert.equal(overlap.amountShare, 76 / 110);
+  assert.equal(overlap.leftAmountShare, 52 / 77);
+  assert.equal(overlap.rightAmountShare, 24 / 33);
+  assert.equal(sharedMarketOverlap(left, marketActivity([])).countShare, 0);
+  assert.equal(sharedMarketOverlap(marketActivity([]), marketActivity([])).countShare, null);
+  assert.equal(sharedMarketOverlap(marketActivity([]), marketActivity([])).amountShare, null);
 });
 
 test("sell after the first buy is ignored when it happens only after settlement", () => {

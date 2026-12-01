@@ -695,3 +695,60 @@ export function computeReport(trades, marketInfo) {
     copy: summarizeCopies(rows),
   };
 }
+
+export function marketActivity(trades) {
+  const markets = new Map();
+  for (const trade of trades) {
+    const conditionId = String(trade?.conditionId || "").toLowerCase();
+    const side = String(trade?.side || "").toUpperCase();
+    const size = Number(trade?.size);
+    const price = Number(trade?.price);
+    if (!conditionId || !(size > 0) || (side !== "BUY" && side !== "SELL") || !Number.isFinite(price)) continue;
+    let market = markets.get(conditionId);
+    if (!market) {
+      market = { conditionId, notional: 0, title: trade.title || "" };
+      markets.set(conditionId, market);
+    }
+    if (!market.title && trade.title) market.title = trade.title;
+    market.notional += price * size;
+  }
+  return markets;
+}
+
+export function sharedMarketOverlap(left, right) {
+  let sharedCount = 0;
+  let leftSharedNotional = 0;
+  let rightSharedNotional = 0;
+  let leftNotional = 0;
+  let rightNotional = 0;
+  for (const market of left.values()) leftNotional += market.notional;
+  for (const market of right.values()) {
+    rightNotional += market.notional;
+    const other = left.get(market.conditionId);
+    if (!other) continue;
+    sharedCount += 1;
+    leftSharedNotional += other.notional;
+    rightSharedNotional += market.notional;
+  }
+  const unionCount = left.size + right.size - sharedCount;
+  const sharedNotional = leftSharedNotional + rightSharedNotional;
+  const totalNotional = leftNotional + rightNotional;
+  return {
+    sharedCount,
+    leftCount: left.size,
+    rightCount: right.size,
+    unionCount,
+    countShare: unionCount > 0 ? sharedCount / unionCount : null,
+    leftCountShare: left.size > 0 ? sharedCount / left.size : null,
+    rightCountShare: right.size > 0 ? sharedCount / right.size : null,
+    leftNotional,
+    rightNotional,
+    leftSharedNotional,
+    rightSharedNotional,
+    sharedNotional,
+    totalNotional,
+    amountShare: totalNotional > 0 ? sharedNotional / totalNotional : null,
+    leftAmountShare: leftNotional > 0 ? leftSharedNotional / leftNotional : null,
+    rightAmountShare: rightNotional > 0 ? rightSharedNotional / rightNotional : null,
+  };
+}

@@ -1,5 +1,5 @@
 import { loadReport } from "./api.js";
-import { computeReport, marketDomain, parseAddress, tradesAboveNotional, tradesWithinDays } from "./metrics.js";
+import { computeReport, marketActivity, marketDomain, parseAddress, sharedMarketOverlap, tradesAboveNotional, tradesWithinDays } from "./metrics.js";
 import { COPY_DELAY_SECONDS, COPY_WINDOW_SECONDS } from "./slippage.js";
 
 const form = document.querySelector("#search");
@@ -9,14 +9,38 @@ const cancel = document.querySelector("#cancel");
 const statusBox = document.querySelector("#status");
 const report = document.querySelector("#report");
 const example = document.querySelector("#example");
+const lede = document.querySelector(".lede");
+const modeSingle = document.querySelector("#mode-single");
+const modeCompare = document.querySelector("#mode-compare");
+const compareForm = document.querySelector("#compare");
+const compareSlots = document.querySelector("#compare-slots");
+const compareAdd = document.querySelector("#compare-add");
+const compareSubmit = document.querySelector("#compare-submit");
+const compareCancel = document.querySelector("#compare-cancel");
+const compareExample = document.querySelector("#compare-example");
+const compareReport = document.querySelector("#compare-report");
+
+const EXAMPLE_ADDRESS = "0x983eedfbd75803602e4a6e6ea9aab6dc6b9c6748";
+const SINGLE_LEDE = lede.textContent;
+const COMPARE_LEDE = "输入 2 到 4 个 Polymarket 地址，并排比较成交、持仓、盈亏、共同市场、领域、价格分布、金额分布和跟单滑点。每个地址仍只统计最近 5,000 笔。";
+const COMPARE_MAX = 4;
+const COMPARE_TONES = ["#1f6a45", "#9d342c", "#8a5a12", "#2c4c7a"];
 
 let controller = null;
+let mode = "single";
 let currentData = null;
 let fullStats = null;
 let selectedDomains = [];
 let minNotional = null;
 let maxNotional = null;
 let windowDays = null;
+let compareLoaded = [];
+let compareDomains = [];
+let compareMin = null;
+let compareMax = null;
+let compareDays = null;
+let compareDomainNames = [];
+let compareSlotsReady = false;
 const TIME_WINDOWS = [30, 60, 90, 180];
 let currentCategories = [];
 let currentWinners = [];
@@ -98,6 +122,22 @@ function setBusy(busy) {
   submit.disabled = busy;
   input.disabled = busy;
   cancel.hidden = !busy;
+  compareSubmit.disabled = busy;
+  compareCancel.hidden = !busy;
+  compareAdd.disabled = busy;
+  compareExample.disabled = busy;
+  modeSingle.disabled = busy;
+  modeCompare.disabled = busy;
+  compareSlots.querySelectorAll("input, button").forEach((node) => {
+    node.disabled = busy;
+  });
+}
+
+function stopLoading() {
+  const running = controller;
+  controller = null;
+  running?.abort();
+  setBusy(false);
 }
 
 function showStatus(message, isError = false) {
@@ -352,37 +392,50 @@ function tradeWindow(trades) {
   return { from, to, tradeCount: trades.length };
 }
 
-function viewFor(domains) {
-  const timed = tradesWithinDays(currentData.trades, windowDays);
-  const universe = tradesAboveNotional(timed, minNotional, maxNotional);
-  const filtered = amountActive() || windowDays > 0;
-  const full = filtered ? computeReport(universe, currentData.marketInfo) : fullStats;
+function scopedTrades(data, domains, days, minimum, maximum) {
+  const universe = tradesAboveNotional(tradesWithinDays(data.trades, days), minimum, maximum);
+  if (!domains.length) return universe;
+  const chosen = new Set(domains);
+  return universe.filter((trade) => chosen.has(marketDomain(data.marketInfo, trade.conditionId)));
+}
+
+function scopedView(data, baseStats, domains, days, minimum, maximum) {
+  const universe = tradesAboveNotional(tradesWithinDays(data.trades, days), minimum, maximum);
+  const filtered = minimum != null || maximum != null || days > 0;
+  const full = filtered ? computeReport(universe, data.marketInfo) : baseStats;
   if (!domains.length) {
     if (!filtered) {
       return {
-        stats: fullStats,
+        stats: baseStats,
         full,
-        tradeCount: currentData.tradeCount,
-        from: currentData.from,
-        to: currentData.to,
+        tradeCount: data.tradeCount,
+        from: data.from,
+        to: data.to,
       };
     }
     return { stats: full, full, ...tradeWindow(universe) };
   }
-  const chosen = new Set(domains);
-  const trades = universe.filter((trade) => chosen.has(marketDomain(currentData.marketInfo, trade.conditionId)));
-  return { stats: computeReport(trades, currentData.marketInfo), full, ...tradeWindow(trades) };
+  const trades = scopedTrades(data, domains, days, minimum, maximum);
+  return { stats: computeReport(trades, data.marketInfo), full, ...tradeWindow(trades) };
+}
+
+function viewFor(domains) {
+  return scopedView(currentData, fullStats, domains, windowDays, minNotional, maxNotional);
 }
 
 function amountActive() {
   return minNotional != null || maxNotional != null;
 }
 
-function amountPhrase() {
-  if (minNotional != null && maxNotional != null) return `单笔买入 ${money.format(minNotional)}–${money.format(maxNotional)}`;
-  if (minNotional != null) return `单笔买入大于 ${money.format(minNotional)}`;
-  if (maxNotional != null) return `单笔买入小于 ${money.format(maxNotional)}`;
+function amountPhraseFor(minimum, maximum) {
+  if (minimum != null && maximum != null) return `单笔买入 ${money.format(minimum)}–${money.format(maximum)}`;
+  if (minimum != null) return `单笔买入大于 ${money.format(minimum)}`;
+  if (maximum != null) return `单笔买入小于 ${money.format(maximum)}`;
   return "";
+}
+
+function amountPhrase() {
+  return amountPhraseFor(minNotional, maxNotional);
 }
 
 function filterHelp(data) {
@@ -404,8 +457,8 @@ function filterHelp(data) {
   return parts.join("");
 }
 
-function readBound(selector) {
-  const raw = String(report.querySelector(selector)?.value ?? "").trim();
+function readBound(root, selector) {
+  const raw = String(root.querySelector(selector)?.value ?? "").trim();
   if (!raw) return null;
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0) return undefined;
@@ -413,8 +466,8 @@ function readBound(selector) {
 }
 
 function applyMinNotional() {
-  const nextMin = readBound("[data-min-notional]");
-  const nextMax = readBound("[data-max-notional]");
+  const nextMin = readBound(report, "[data-min-notional]");
+  const nextMax = readBound(report, "[data-max-notional]");
   if (nextMin === undefined || nextMax === undefined) return;
   minNotional = nextMin;
   maxNotional = nextMax;
@@ -873,7 +926,7 @@ function render(data, full, view, domain, scroll) {
     ? [scopeName, timeText, amountText, `${view.tradeCount.toLocaleString("zh-CN")} 笔`].filter(Boolean).join(" · ")
     : (data.hasMore ? "最近 5,000 笔成交" : `全部 ${data.tradeCount.toLocaleString("zh-CN")} 笔成交`);
 
-  report.hidden = false;
+  report.hidden = mode !== "single";
   report.innerHTML = `
     <section class="summary">
       <div>
@@ -1031,7 +1084,763 @@ function render(data, full, view, domain, scroll) {
       </ol>
     </details>
   `;
-  if (scroll) report.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (scroll && mode === "single") report.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function profileName(data) {
+  return data.name || data.pseudonym || "未命名地址";
+}
+
+function shortAddress(address) {
+  const text = String(address || "");
+  if (text.length < 12) return text;
+  return `${text.slice(0, 6)}…${text.slice(-4)}`;
+}
+
+function bestIndex(values, direction) {
+  if (direction !== "high" && direction !== "low") return -1;
+  const ranked = [];
+  values.forEach((value, index) => {
+    if (value == null || !Number.isFinite(value)) return;
+    ranked.push({ value, index });
+  });
+  if (ranked.length < 2) return -1;
+  ranked.sort((a, b) => (direction === "high" ? b.value - a.value : a.value - b.value));
+  const scale = Math.max(Math.abs(ranked[0].value), Math.abs(ranked[1].value), 1);
+  if (Math.abs(ranked[0].value - ranked[1].value) <= scale * 1e-6) return -1;
+  return ranked[0].index;
+}
+
+function readCompareInputs() {
+  return [...compareSlots.querySelectorAll("input")].map((node) => node.value);
+}
+
+function renderCompareSlots(values) {
+  const list = values.slice(0, COMPARE_MAX);
+  while (list.length < 2) list.push("");
+  compareSlots.innerHTML = list.map((value, index) => `
+    <div class="compare-slot">
+      <label for="compare-address-${index}">地址 ${index + 1}</label>
+      <div class="field">
+        <input id="compare-address-${index}" autocomplete="off" spellcheck="false" placeholder="0x… 或 polymarket.com/profile/0x…" value="${escapeHtml(value)}">
+        ${list.length > 2 ? `<button type="button" data-remove-slot="${index}" aria-label="移除地址 ${index + 1}">移除</button>` : ""}
+      </div>
+    </div>
+  `).join("");
+  compareAdd.hidden = list.length >= COMPARE_MAX;
+}
+
+function ensureCompareSlots() {
+  if (compareSlotsReady) return;
+  compareSlotsReady = true;
+  const first = input.value.trim();
+  renderCompareSlots(first ? [first, ""] : ["", ""]);
+}
+
+function setMode(next) {
+  if (next === mode) return;
+  stopLoading();
+  showStatus("");
+  mode = next;
+  const comparing = mode === "compare";
+  modeSingle.setAttribute("aria-selected", comparing ? "false" : "true");
+  modeCompare.setAttribute("aria-selected", comparing ? "true" : "false");
+  form.hidden = comparing;
+  compareForm.hidden = !comparing;
+  report.hidden = comparing || !currentData;
+  compareReport.hidden = !comparing || compareLoaded.length === 0;
+  lede.textContent = comparing ? COMPARE_LEDE : SINGLE_LEDE;
+  if (comparing) ensureCompareSlots();
+}
+
+function openAddress(address) {
+  input.value = address;
+  setMode("single");
+  analyze(address);
+}
+
+function compareHeads(drafts) {
+  return drafts.map((col, index) => {
+    const tone = COMPARE_TONES[index % COMPARE_TONES.length];
+    return `
+      <th>
+        <span class="compare-id">
+          <span class="compare-swatch" style="background:${tone}"></span>
+          <span>${escapeHtml(profileName(col.data))}</span>
+          <a href="https://polymarket.com/profile/${col.data.address}" target="_blank" rel="noreferrer">${escapeHtml(shortAddress(col.data.address))}</a>
+        </span>
+      </th>
+    `;
+  }).join("");
+}
+
+function compareFilterHelp(drafts) {
+  const parts = [];
+  if (compareDays > 0) {
+    parts.push(`当前只统计最近 ${compareDays} 天内的成交。`);
+    const cutoff = Date.now() / 1000 - compareDays * 86400;
+    const short = drafts.filter((col) => col.data.hasMore && col.data.from != null && col.data.from > cutoff);
+    if (short.length) {
+      parts.push(`${short.map((col) => profileName(col.data)).join("、")} 已加载的成交没有覆盖完整的 ${compareDays} 天。`);
+    }
+  }
+  if (compareMin != null && compareMax != null && compareMin >= compareMax) {
+    parts.push("左边的数需要小于右边，当前没有成交同时满足这两个条件。");
+  } else if (compareMin != null || compareMax != null) {
+    parts.push(`只保留${amountPhraseFor(compareMin, compareMax)} 的成交。卖出不计入，等于边界不算。`);
+  } else if (!(compareDays > 0)) {
+    parts.push("时间和金额会对所有地址一起生效。只填左边表示大于该金额，只填右边表示小于该金额，两个都填表示介于两者之间。等于边界不算，卖出不计入。");
+  }
+  return parts.join("");
+}
+
+function compareScopeLine() {
+  const parts = [];
+  if (compareDomains.length) parts.push(`当前只看${compareDomains.map((name) => domainLabel(name)).join("、")}。指标对照、共同市场、价格分布和金额分布都只含这些领域。`);
+  else parts.push("当前是全部领域。");
+  if (compareDays > 0) parts.push(`时间筛选下，只含最近 ${compareDays} 天的成交。`);
+  const amountText = amountPhraseFor(compareMin, compareMax);
+  if (amountText) parts.push(`金额筛选下，只含${amountText} 的成交。`);
+  parts.push("领域分布仍按当前时间和金额范围内的全部领域计算，不随上面选中的领域变化。");
+  return parts.join("");
+}
+
+function renderCompareFilters(drafts) {
+  return `
+    <form class="amount-filter" data-compare-filter>
+      <div class="filter-line">
+        <label for="compare-min-notional">单笔买入</label>
+        <input id="compare-min-notional" data-compare-min type="number" min="0" step="any" inputmode="decimal" value="${compareMin == null ? "" : escapeHtml(String(compareMin))}" placeholder="大于">
+        <span aria-hidden="true">–</span>
+        <input id="compare-max-notional" data-compare-max type="number" min="0" step="any" inputmode="decimal" value="${compareMax == null ? "" : escapeHtml(String(compareMax))}" placeholder="小于" aria-label="小于">
+        <span>美元</span>
+        <button type="submit">应用</button>
+        ${compareMin != null || compareMax != null ? `<button type="button" data-compare-clear>清除</button>` : ""}
+      </div>
+      <div class="filter-line">
+        <span>时间范围</span>
+        <div class="filter-picks">
+          <button type="button" data-compare-window="" aria-pressed="${compareDays == null ? "true" : "false"}">全部</button>
+          ${TIME_WINDOWS.map((days) => `<button type="button" data-compare-window="${days}" aria-pressed="${compareDays === days ? "true" : "false"}">最近${days}天</button>`).join("")}
+        </div>
+      </div>
+      <p>${escapeHtml(compareFilterHelp(drafts))}</p>
+    </form>
+  `;
+}
+
+function renderCompareDomainTabs(names) {
+  const chosen = new Set(compareDomains);
+  const tabs = [
+    `<button type="button" data-compare-domain-all aria-pressed="${compareDomains.length ? "false" : "true"}">全部</button>`,
+    ...names.map((name, index) => `<button type="button" data-compare-domain="${index}" aria-pressed="${chosen.has(name) ? "true" : "false"}">${escapeHtml(domainLabel(name))}</button>`),
+  ];
+  return `<div class="domain-tabs" role="group" aria-label="市场领域">${tabs.join("")}</div>`;
+}
+
+function renderMetricTable(drafts, groups) {
+  const body = groups.map((group) => {
+    const rows = group.rows.map((row) => {
+      const values = drafts.map((col) => row.read(col));
+      const best = bestIndex(values, row.better);
+      const cells = drafts.map((col, index) => {
+        const value = values[index];
+        const toneValue = row.toneOf ? row.toneOf(value) : value;
+        const toneClass = row.tone === "pnl" ? pnlClass(toneValue) : row.tone === "slip" ? slipClass(toneValue) : "";
+        const cls = [best === index ? "best" : "", toneClass].filter(Boolean).join(" ");
+        const sub = row.sub ? row.sub(col, value) : "";
+        return `<td class="${cls}"><span class="compare-main">${escapeHtml(row.text(value, col))}</span>${sub ? `<span class="compare-sub">${escapeHtml(sub)}</span>` : ""}</td>`;
+      }).join("");
+      return `<tr><th scope="row">${escapeHtml(row.label)}</th>${cells}</tr>`;
+    }).join("");
+    return `<tr class="compare-group"><th colspan="${drafts.length + 1}">${escapeHtml(group.title)}</th></tr>${rows}`;
+  }).join("");
+  return `
+    <div class="table-wrap compare-wrap">
+      <table class="compare-table">
+        <thead>
+          <tr><th>指标</th>${compareHeads(drafts)}</tr>
+        </thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function slipMetric(label, field, rateField) {
+  return {
+    label,
+    better: "low",
+    tone: "slip",
+    read: (col) => (col.view.stats.copy?.filled ? col.view.stats.copy[field] : null),
+    text: (value) => formatSlip(value),
+    sub: (col) => (col.view.stats.copy?.filled ? formatSlipRate(col.view.stats.copy[rateField]) : ""),
+  };
+}
+
+function compareMetricGroups() {
+  return [
+    {
+      title: "账户",
+      rows: [
+        {
+          label: "注册日期",
+          read: () => null,
+          text: (_value, col) => (col.data.createdAt ? dayClock.format(col.data.createdAt * 1000) : "—"),
+          sub: (col) => {
+            const days = elapsedDays(col.data.createdAt);
+            return days == null ? "没有查到注册日期" : `距今 ${days.toLocaleString("zh-CN")} 天`;
+          },
+        },
+        {
+          label: "活跃天数",
+          read: (col) => col.view.stats.performance.activeDays,
+          text: (value) => `${Number(value || 0).toLocaleString("zh-CN")} 天`,
+        },
+        {
+          label: "首次成交距今",
+          read: () => null,
+          text: (_value, col) => {
+            const at = col.view.stats.performance.firstTradeAt;
+            if (at == null) return "—";
+            return formatDuration(Math.max(0, Date.now() / 1000 - at));
+          },
+        },
+        {
+          label: "成交笔数",
+          read: (col) => col.view.tradeCount,
+          text: (value) => Number(value || 0).toLocaleString("zh-CN"),
+        },
+        {
+          label: "市场数",
+          read: (col) => col.view.stats.marketCount,
+          text: (value) => Number(value || 0).toLocaleString("zh-CN"),
+        },
+        {
+          label: "时间范围",
+          read: () => null,
+          text: (_value, col) => (col.view.from && col.view.to ? `${clock.format(col.view.from * 1000)} – ${clock.format(col.view.to * 1000)}` : "—"),
+          sub: () => "北京时间",
+        },
+      ],
+    },
+    {
+      title: "买卖",
+      rows: [
+        {
+          label: "买入",
+          read: () => null,
+          text: (_value, col) => `${col.view.stats.buys.count.toLocaleString("zh-CN")} 笔`,
+          sub: (col) => `${shares.format(col.view.stats.buys.shares)} 份 · ${money.format(col.view.stats.buys.usdc)}`,
+        },
+        {
+          label: "卖出",
+          read: () => null,
+          text: (_value, col) => `${col.view.stats.sells.count.toLocaleString("zh-CN")} 笔`,
+          sub: (col) => `${shares.format(col.view.stats.sells.shares)} 份 · ${money.format(col.view.stats.sells.usdc)}`,
+        },
+        {
+          label: "平均买入成本",
+          read: (col) => col.view.stats.avgBuyCost,
+          text: (value) => (value == null ? "—" : price.format(value)),
+        },
+        {
+          label: "平均买入金额",
+          read: (col) => col.view.stats.avgBuyAmount,
+          text: (value) => (value == null ? "—" : money.format(value)),
+        },
+        {
+          label: "平均持有时长",
+          read: () => null,
+          text: (_value, col) => formatDuration(col.view.stats.avgHoldSeconds),
+        },
+        {
+          label: "持有至结算",
+          read: (col) => {
+            const hold = col.view.stats.holdToSettlement;
+            return hold.settled ? hold.qualified / hold.settled : null;
+          },
+          text: (_value, col) => {
+            const hold = col.view.stats.holdToSettlement;
+            if (!hold.settled) return "—";
+            return `${hold.qualified.toLocaleString("zh-CN")}/${hold.settled.toLocaleString("zh-CN")}`;
+          },
+          sub: (col) => {
+            const hold = col.view.stats.holdToSettlement;
+            if (!hold.settled) return "没有已结算市场";
+            return percent.format(hold.qualified / hold.settled);
+          },
+        },
+      ],
+    },
+    {
+      title: "盈亏",
+      rows: [
+        {
+          label: "累计盈亏",
+          better: "high",
+          tone: "pnl",
+          read: (col) => col.view.stats.performance.pnl,
+          text: (value) => signedMoney(value),
+        },
+        {
+          label: "收益率",
+          better: "high",
+          tone: "pnl",
+          read: (col) => col.view.stats.performance.returnRate,
+          text: (value) => (value == null ? "—" : percent.format(value)),
+        },
+        {
+          label: "胜率",
+          better: "high",
+          read: (col) => {
+            const perf = col.view.stats.performance;
+            return perf.decided ? perf.wins / perf.decided : null;
+          },
+          text: (_value, col) => {
+            const perf = col.view.stats.performance;
+            if (!perf.decided) return "—";
+            return `${perf.wins.toLocaleString("zh-CN")}/${perf.decided.toLocaleString("zh-CN")}（${percent.format(perf.wins / perf.decided)}）`;
+          },
+        },
+        {
+          label: "已结束市场",
+          read: (col) => col.view.stats.performance.decided,
+          text: (value) => Number(value || 0).toLocaleString("zh-CN"),
+          sub: (col) => `未结束 ${col.view.stats.performance.open.toLocaleString("zh-CN")}`,
+        },
+        {
+          label: "平均盈利",
+          better: "high",
+          tone: "pnl",
+          read: (col) => col.view.stats.performance.avgWin,
+          text: (value) => (value == null ? "—" : signedMoney(value)),
+          sub: (col) => `${col.view.stats.performance.wins.toLocaleString("zh-CN")} 个盈利市场`,
+        },
+        {
+          label: "平均亏损",
+          better: "low",
+          tone: "pnl",
+          toneOf: (value) => (value == null ? null : -value),
+          read: (col) => col.view.stats.performance.avgLoss,
+          text: (value) => (value == null ? "—" : signedMoney(-value)),
+          sub: (col) => `${col.view.stats.performance.losses.toLocaleString("zh-CN")} 个亏损市场`,
+        },
+        {
+          label: "盈亏比",
+          better: "high",
+          read: (col) => col.view.stats.performance.payoffRatio,
+          text: (value) => formatRatio(value),
+        },
+        {
+          label: "期望值",
+          better: "high",
+          tone: "pnl",
+          read: (col) => col.view.stats.performance.expectancy,
+          text: (value) => signedMoney(value),
+        },
+        {
+          label: "夏普",
+          better: "high",
+          tone: "pnl",
+          read: (col) => col.view.stats.performance.sharpe,
+          text: (value) => formatRatio(value),
+          sub: (col) => `${col.view.stats.performance.sampleDays.toLocaleString("zh-CN")} 个自然日`,
+        },
+        {
+          label: "索提诺",
+          better: "high",
+          tone: "pnl",
+          read: (col) => col.view.stats.performance.sortino,
+          text: (value) => formatRatio(value),
+          sub: (col) => `${col.view.stats.performance.sampleDays.toLocaleString("zh-CN")} 个自然日`,
+        },
+        {
+          label: "利润因子",
+          better: "high",
+          read: (col) => col.view.stats.performance.profitFactor,
+          text: (value) => formatRatio(value),
+          sub: (col) => {
+            const perf = col.view.stats.performance;
+            return `盈利 ${money.format(perf.grossProfit)} · 亏损 ${money.format(perf.grossLoss)}`;
+          },
+        },
+      ],
+    },
+    {
+      title: "跟单滑点",
+      rows: [
+        slipMetric("滑点中位数", "median", "medianRate"),
+        slipMetric("75 分位", "p75", "p75Rate"),
+        slipMetric("90 分位", "p90", "p90Rate"),
+        slipMetric("金额加权", "weighted", "weightedRate"),
+        {
+          label: "跟买 / 跟卖",
+          read: () => null,
+          text: (_value, col) => {
+            const copy = col.view.stats.copy;
+            if (!copy?.attempted) return "—";
+            const parts = [];
+            if (copy.buyCount) parts.push(`买 ${formatSlip(copy.buyMedian)}`);
+            if (copy.sellCount) parts.push(`卖 ${formatSlip(copy.sellMedian)}`);
+            return parts.join(" · ") || "—";
+          },
+          sub: (col) => {
+            const copy = col.view.stats.copy;
+            if (!copy?.attempted) return "";
+            const parts = [];
+            if (copy.buyCount) parts.push(formatSlipRate(copy.buyMedianRate));
+            if (copy.sellCount) parts.push(formatSlipRate(copy.sellMedianRate));
+            return parts.join(" · ");
+          },
+        },
+        {
+          label: "跟满",
+          read: () => null,
+          text: (_value, col) => {
+            const copy = col.view.stats.copy;
+            if (!copy?.attempted) return "—";
+            return `${copy.filled.toLocaleString("zh-CN")} 笔`;
+          },
+          sub: (col) => (col.view.stats.copy?.attempted ? money.format(col.view.stats.copy.filledUsdc) : ""),
+        },
+        {
+          label: "没跟满",
+          read: () => null,
+          text: (_value, col) => {
+            const copy = col.view.stats.copy;
+            if (!copy?.attempted) return "—";
+            return `${(copy.partial + copy.miss).toLocaleString("zh-CN")} 笔`;
+          },
+          sub: (col) => {
+            const copy = col.view.stats.copy;
+            if (!copy?.attempted) return "";
+            return money.format(copy.partialUsdc + copy.missUsdc);
+          },
+        },
+        {
+          label: "滑点折合",
+          better: "low",
+          tone: "slip",
+          read: (col) => (col.view.stats.copy?.filled ? col.view.stats.copy.cost : null),
+          text: (value) => signedMoney(value),
+          sub: (col) => {
+            const copy = col.view.stats.copy;
+            if (!copy?.filled || !(copy.filledUsdc > 0)) return "";
+            return `占跟满金额 ${percent.format(copy.cost / copy.filledUsdc)}`;
+          },
+        },
+      ],
+    },
+  ];
+}
+
+function renderDomainCompare(drafts, names) {
+  if (!names.length) return `<p class="empty">没有可归类的市场。</p>`;
+  const body = names.map((name) => {
+    const cells = drafts.map((col) => {
+      const item = col.view.full.categories.find((category) => category.name === name);
+      if (!item) return "<td>—</td>";
+      return `<td><span class="compare-main">${item.count.toLocaleString("zh-CN")}</span><span class="compare-sub">${percent.format(item.share)} · ${escapeHtml(formatWinRate(item))}</span></td>`;
+    }).join("");
+    return `<tr><th scope="row">${escapeHtml(domainLabel(name))}</th>${cells}</tr>`;
+  }).join("");
+  return `
+    <div class="table-wrap compare-wrap">
+      <table class="compare-table">
+        <thead><tr><th>领域</th>${compareHeads(drafts)}</tr></thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderBucketCompare(drafts, pick, cell) {
+  const series = drafts.map((col) => pick(col) || []);
+  const length = Math.max(0, ...series.map((rows) => rows.length));
+  if (!length) return `<p class="empty">没有可对比的分布。</p>`;
+  const body = Array.from({ length }, (_item, index) => {
+    const label = series.find((rows) => rows[index]?.label)?.[index]?.label || "";
+    const cells = series.map((rows) => `<td>${cell(rows[index])}</td>`).join("");
+    return `<tr><th scope="row">${escapeHtml(label)}</th>${cells}</tr>`;
+  }).join("");
+  return `
+    <div class="table-wrap compare-wrap">
+      <table class="compare-table">
+        <thead><tr><th>区间</th>${compareHeads(drafts)}</tr></thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function priceCompareCell(row) {
+  if (!row?.count) return "—";
+  const avg = row.avgPrice == null ? "—" : price.format(row.avgPrice);
+  return `<span class="compare-main">${percent.format(row.share)}</span><span class="compare-sub">${money.format(row.usdc)} · 均价 ${avg} · ${escapeHtml(formatBucketWin(row))} · 期望 ${escapeHtml(formatExpectation(row.expectation))}</span>`;
+}
+
+function amountCompareCell(row) {
+  if (!row?.count) return "—";
+  const avg = row.avgAmount == null ? "—" : money.format(row.avgAmount);
+  return `<span class="compare-main">${percent.format(row.share)}</span><span class="compare-sub">${moneyWhole.format(row.from)}–${moneyWhole.format(row.to)} · 均额 ${avg} · ${row.count.toLocaleString("zh-CN")} · ${escapeHtml(formatBucketWin(row))}</span>`;
+}
+
+function renderCompareWarnings(drafts) {
+  const items = drafts.flatMap((col) => (col.data.warnings || []).map((item) => `${profileName(col.data)}：${item}`));
+  if (!items.length) return "";
+  return `<ul class="warnings">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`;
+}
+
+function unionDomainNames(drafts) {
+  const counts = new Map();
+  for (const col of drafts) {
+    for (const category of col.view.full.categories) {
+      counts.set(category.name, (counts.get(category.name) || 0) + category.count);
+    }
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0]), "zh-CN"))
+    .map(([name]) => name);
+}
+
+function overlapPercent(value) {
+  return value == null ? "—" : percent.format(value);
+}
+
+function shareCount(part, whole, ratio) {
+  if (!whole) return "—";
+  return `${part.toLocaleString("zh-CN")}/${whole.toLocaleString("zh-CN")}（${percent.format(ratio)}）`;
+}
+
+function shareMoney(part, whole, ratio) {
+  if (!(whole > 0)) return "—";
+  return `${money.format(part)} / ${money.format(whole)}（${percent.format(ratio)}）`;
+}
+
+function renderSharedMarkets(drafts) {
+  const books = drafts.map((col) => marketActivity(scopedTrades(col.data, compareDomains, compareDays, compareMin, compareMax)));
+  const pairs = [];
+  for (let left = 0; left < drafts.length; left += 1) {
+    for (let right = left + 1; right < drafts.length; right += 1) {
+      pairs.push({
+        left: drafts[left],
+        right: drafts[right],
+        overlap: sharedMarketOverlap(books[left], books[right]),
+      });
+    }
+  }
+  const blocks = pairs.map((pair) => {
+    const overlap = pair.overlap;
+    const heading = pairs.length > 1
+      ? `<h4>${escapeHtml(profileName(pair.left.data))} × ${escapeHtml(profileName(pair.right.data))}</h4>`
+      : "";
+    return `
+      <div class="overlap-pair">
+        ${heading}
+        <div class="split">
+          <div>
+            <span class="label">市场数量</span>
+            <strong class="num hero">${overlapPercent(overlap.countShare)}</strong>
+            <p class="muted">${overlap.unionCount ? `${overlap.sharedCount.toLocaleString("zh-CN")} / ${overlap.unionCount.toLocaleString("zh-CN")} 个市场` : "两边都没有市场"}</p>
+          </div>
+          <div>
+            <span class="label">交易金额</span>
+            <strong class="num hero">${overlapPercent(overlap.amountShare)}</strong>
+            <p class="muted">${overlap.totalNotional > 0 ? `${money.format(overlap.sharedNotional)} / ${money.format(overlap.totalNotional)}` : "两边都没有成交额"}</p>
+          </div>
+        </div>
+        <ul class="fine">
+          <li>${escapeHtml(profileName(pair.left.data))}：市场 ${shareCount(overlap.sharedCount, overlap.leftCount, overlap.leftCountShare)}，成交额 ${shareMoney(overlap.leftSharedNotional, overlap.leftNotional, overlap.leftAmountShare)}</li>
+          <li>${escapeHtml(profileName(pair.right.data))}：市场 ${shareCount(overlap.sharedCount, overlap.rightCount, overlap.rightCountShare)}，成交额 ${shareMoney(overlap.rightSharedNotional, overlap.rightNotional, overlap.rightAmountShare)}</li>
+        </ul>
+      </div>
+    `;
+  }).join("");
+  return `
+    <section class="panel" id="shared-markets">
+      <header>
+        <h3>共同市场</h3>
+        <p>两个地址都有成交，才算共同交易过这个市场。上面两个比例的分母是两边合在一起：市场数先去掉重复，成交额是两边的全部成交额相加。成交额按当前筛选里的每一笔计算，价格 × 份额，买入和卖出都计入。下面两行把分母换成每个地址自己的市场数和成交额。</p>
+      </header>
+      ${blocks}
+    </section>
+  `;
+}
+
+function renderCompare(drafts, scroll) {
+  compareReport.hidden = mode !== "compare";
+  compareReport.innerHTML = `
+    <section class="summary compare-summary">
+      <div>
+        <p class="kicker">地址对比 · ${drafts.length} 个地址</p>
+        <h2>${drafts.map((col) => escapeHtml(profileName(col.data))).join("、")}</h2>
+        <ul class="compare-people">
+          ${drafts.map((col, index) => `
+            <li>
+              <span class="compare-swatch" style="background:${COMPARE_TONES[index % COMPARE_TONES.length]}"></span>
+              <a href="https://polymarket.com/profile/${col.data.address}" target="_blank" rel="noreferrer">${escapeHtml(profileName(col.data))}</a>
+              <span class="muted">${escapeHtml(shortAddress(col.data.address))}</span>
+              <span class="muted">${col.data.fromCache ? "本地缓存" : "刚刚获取"}</span>
+              <button type="button" data-open-address="${escapeHtml(col.data.address)}">查看画像</button>
+            </li>
+          `).join("")}
+        </ul>
+        <div class="cache-line">
+          <p>每个地址单独统计最近 5,000 笔。底色标出同一行里更好的数字。</p>
+          <button type="button" data-compare-refresh>全部重新获取</button>
+        </div>
+      </div>
+    </section>
+    ${renderCompareFilters(drafts)}
+    ${renderCompareDomainTabs(compareDomainNames)}
+    <p class="scope-line">${escapeHtml(compareScopeLine())}</p>
+    <section class="panel">
+      <header>
+        <h3>指标对照</h3>
+        <p>底色只标在方向明确、而且没有打平的那一格。累计盈亏、收益率、胜率、平均盈利、盈亏比、期望值、夏普、索提诺和利润因子取更高；平均亏损取亏得更少；跟单滑点取更低，正数表示跟得更差。只有一个地址有数字时不标。注册日期不随领域、时间和金额变化。</p>
+      </header>
+      ${renderMetricTable(drafts, compareMetricGroups())}
+    </section>
+    ${renderSharedMarkets(drafts)}
+    <section class="panel">
+      <header>
+        <h3>领域分布</h3>
+        <p>主数字是该领域的市场数，下面是占该地址市场数的比例和胜率。这一表不跟随上面选中的领域收窄。</p>
+      </header>
+      ${renderDomainCompare(drafts, compareDomainNames)}
+    </section>
+    <section class="panel">
+      <header>
+        <h3>买入价格分布</h3>
+        <p>主数字是该价格带占这个地址买入金额的比例。下面是金额、均价、胜率和期望。分档口径与单个地址相同。</p>
+      </header>
+      ${renderBucketCompare(drafts, (col) => col.view.stats.priceBuckets, priceCompareCell)}
+    </section>
+    <section class="panel">
+      <header>
+        <h3>买入金额分布</h3>
+        <p>主数字是该档占这一张表的市场数或笔数。金额范围按每个地址自己的最大买入分成五档，所以同一档的美元区间可以不同。</p>
+      </header>
+      <div class="amount-block">
+        <h4>按市场</h4>
+        ${renderBucketCompare(drafts, (col) => col.view.stats.amountBuckets?.markets, amountCompareCell)}
+      </div>
+      <div class="amount-block">
+        <h4>按交易</h4>
+        ${renderBucketCompare(drafts, (col) => col.view.stats.amountBuckets?.trades, amountCompareCell)}
+      </div>
+    </section>
+    ${renderCompareWarnings(drafts)}
+    <details class="notes">
+      <summary>对比口径</summary>
+      <ol>
+        <li>每个地址单独取最近 5,000 笔成交，口径与单个地址画像相同。地址之间不会合并，也不会互相占用跟单滑点里的成交。</li>
+        <li>时间和单笔买入筛选对所有地址一起生效。领域可以多选；选中后，指标对照、共同市场、价格分布和金额分布只重算这些领域。领域分布本身仍列出当前时间和金额范围内的全部领域。</li>
+        <li>共同市场只算两个地址都成交过的市场。市场数量占比 = 共同市场数 ÷ 两边合起来的市场数。交易金额占比 = 两边在共同市场上的成交额 ÷ 两边的全部成交额。每个地址自己的占比，分母换成这个地址自己的市场数和成交额。</li>
+        <li>点「查看画像」回到该地址的完整明细，包括成交列表和前十名市场。</li>
+        <li>再次对比同一个地址时，优先使用这个浏览器里的缓存。要更新，点「全部重新获取」。</li>
+      </ol>
+    </details>
+  `;
+  if (scroll && mode === "compare") compareReport.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function paintCompare(scroll) {
+  if (!compareLoaded.length) return;
+  const savedY = window.scrollY;
+  const draftFor = () => compareLoaded.map((item) => ({
+    data: item.data,
+    view: scopedView(item.data, item.stats, compareDomains, compareDays, compareMin, compareMax),
+  }));
+  let drafts = draftFor();
+  const available = new Set();
+  for (const col of drafts) {
+    for (const category of col.view.full.categories) available.add(category.name);
+  }
+  const kept = compareDomains.filter((name) => available.has(name));
+  if (kept.length !== compareDomains.length) {
+    compareDomains = kept;
+    drafts = draftFor();
+  }
+  compareDomainNames = unionDomainNames(drafts);
+  renderCompare(drafts, scroll);
+  if (!scroll) window.scrollTo(0, savedY);
+}
+
+async function runCompare(rawList, options = {}) {
+  const seen = new Set();
+  const addresses = [];
+  for (const raw of rawList) {
+    const text = String(raw ?? "").trim();
+    if (!text) {
+      showStatus("还有地址空着。填上，或移除多余的格子。", true);
+      return;
+    }
+    const address = parseAddress(text);
+    if (!address) {
+      showStatus("有地址无法识别。请输入 0x 地址，或带有 0x 地址的主页链接。", true);
+      return;
+    }
+    if (seen.has(address)) {
+      showStatus("有重复地址。每个地址保留一个即可。", true);
+      return;
+    }
+    seen.add(address);
+    addresses.push(address);
+  }
+  if (addresses.length < 2) {
+    showStatus("至少需要两个不同的地址。", true);
+    return;
+  }
+  if (addresses.length > COMPARE_MAX) {
+    showStatus(`最多对比 ${COMPARE_MAX} 个地址。`, true);
+    return;
+  }
+
+  const previous = controller;
+  controller = new AbortController();
+  previous?.abort();
+  const signal = controller.signal;
+  setBusy(true);
+  compareReport.hidden = true;
+  try {
+    const loaded = [];
+    for (let index = 0; index < addresses.length; index += 1) {
+      const address = addresses[index];
+      const label = `${index + 1}/${addresses.length} ${shortAddress(address)}`;
+      showStatus(options.refresh ? `正在重新获取 ${label}…` : `正在读取 ${label}…`);
+      let data;
+      try {
+        data = await loadReport(address, (message) => showStatus(`${label} · ${message}`), signal, options);
+      } catch (error) {
+        if (signal.aborted || error?.name === "AbortError") throw error;
+        throw new Error(`${shortAddress(address)}：${error?.message || "读取失败"}`);
+      }
+      if (signal.aborted) return;
+      showStatus(`${label} · 正在计算…`);
+      loaded.push({ data, stats: computeReport(data.trades, data.marketInfo) });
+    }
+    if (signal.aborted) return;
+    compareLoaded = loaded;
+    if (!options.keepFilters) {
+      compareDays = null;
+      compareMin = null;
+      compareMax = null;
+      compareDomains = [];
+    }
+    showStatus("");
+    paintCompare(true);
+  } catch (error) {
+    if (signal.aborted || error?.name === "AbortError") {
+      if (controller?.signal === signal) showStatus("已取消。");
+      return;
+    }
+    compareReport.hidden = true;
+    showStatus(error?.message || "对比失败，请稍后重试。", true);
+  } finally {
+    if (controller?.signal === signal) setBusy(false);
+  }
 }
 
 function escapeHtml(value) {
@@ -1211,16 +2020,123 @@ form.addEventListener("submit", (event) => {
 
 cancel.addEventListener("click", () => controller?.abort());
 example.addEventListener("click", () => {
-  input.value = "0x983eedfbd75803602e4a6e6ea9aab6dc6b9c6748";
+  input.value = EXAMPLE_ADDRESS;
   analyze(input.value);
+});
+
+modeSingle.addEventListener("click", () => setMode("single"));
+modeCompare.addEventListener("click", () => setMode("compare"));
+
+compareForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  runCompare(readCompareInputs());
+});
+
+compareAdd.addEventListener("click", () => {
+  const values = readCompareInputs();
+  if (values.length >= COMPARE_MAX) return;
+  values.push("");
+  renderCompareSlots(values);
+  compareSlots.querySelectorAll("input")[values.length - 1]?.focus();
+});
+
+compareSlots.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-remove-slot]");
+  if (!button) return;
+  const values = readCompareInputs();
+  values.splice(Number(button.dataset.removeSlot), 1);
+  renderCompareSlots(values);
+});
+
+compareExample.addEventListener("click", () => {
+  const inputs = [...compareSlots.querySelectorAll("input")];
+  const existing = new Set(inputs.map((node) => parseAddress(node.value)).filter(Boolean));
+  if (existing.has(EXAMPLE_ADDRESS)) {
+    showStatus("示例地址已经在列表里。再找一个不同的地址。");
+    return;
+  }
+  const empty = inputs.find((node) => !node.value.trim());
+  if (empty) {
+    empty.value = EXAMPLE_ADDRESS;
+    empty.focus();
+    return;
+  }
+  if (inputs.length >= COMPARE_MAX) return;
+  renderCompareSlots([...inputs.map((node) => node.value), EXAMPLE_ADDRESS]);
+});
+
+compareCancel.addEventListener("click", () => controller?.abort());
+
+compareReport.addEventListener("submit", (event) => {
+  if (!event.target.closest("[data-compare-filter]")) return;
+  event.preventDefault();
+  const nextMin = readBound(compareReport, "[data-compare-min]");
+  const nextMax = readBound(compareReport, "[data-compare-max]");
+  if (nextMin === undefined || nextMax === undefined) return;
+  compareMin = nextMin;
+  compareMax = nextMax;
+  paintCompare(false);
+});
+
+compareReport.addEventListener("click", (event) => {
+  const open = event.target.closest("[data-open-address]");
+  if (open) {
+    openAddress(open.getAttribute("data-open-address"));
+    return;
+  }
+  if (event.target.closest("[data-compare-refresh]")) {
+    runCompare(compareLoaded.map((item) => item.data.address), { refresh: true, keepFilters: true });
+    return;
+  }
+  if (event.target.closest("[data-compare-clear]")) {
+    compareMin = null;
+    compareMax = null;
+    paintCompare(false);
+    return;
+  }
+  const windowButton = event.target.closest("button[data-compare-window]");
+  if (windowButton) {
+    const next = windowButton.dataset.compareWindow ? Number(windowButton.dataset.compareWindow) : null;
+    if (next !== compareDays) {
+      compareDays = next;
+      paintCompare(false);
+    }
+    return;
+  }
+  if (event.target.closest("[data-compare-domain-all]")) {
+    if (compareDomains.length) {
+      compareDomains = [];
+      paintCompare(false);
+    }
+    return;
+  }
+  const domainButton = event.target.closest("button[data-compare-domain]");
+  if (!domainButton) return;
+  const name = compareDomainNames[Number(domainButton.dataset.compareDomain)];
+  if (name === undefined) return;
+  const next = new Set(compareDomains);
+  if (next.has(name)) next.delete(name);
+  else next.add(name);
+  compareDomains = compareDomainNames.filter((item) => next.has(item));
+  paintCompare(false);
 });
 
 if (location.protocol === "file:") {
   showStatus("请先运行 node server.js，再打开 http://127.0.0.1:3780 。不要直接双击这个文件。", true);
-}
-
-const preset = new URLSearchParams(location.search).get("address");
-if (preset) {
-  input.value = preset;
-  analyze(preset);
+} else {
+  const params = new URLSearchParams(location.search);
+  const comparePreset = params.get("compare");
+  if (comparePreset) {
+    const parts = comparePreset.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean).slice(0, COMPARE_MAX);
+    compareSlotsReady = true;
+    renderCompareSlots(parts);
+    setMode("compare");
+    if (parts.length >= 2) runCompare(parts);
+  } else {
+    const preset = params.get("address");
+    if (preset) {
+      input.value = preset;
+      analyze(preset);
+    }
+  }
 }
