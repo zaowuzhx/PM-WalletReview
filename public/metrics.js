@@ -247,6 +247,218 @@ export function buyAmountBuckets(trades, results) {
   };
 }
 
+function quantileSorted(sorted, p) {
+  if (sorted.length === 0) return null;
+  if (sorted.length === 1) return sorted[0];
+  const pos = (sorted.length - 1) * p;
+  const low = Math.floor(pos);
+  const high = Math.ceil(pos);
+  if (low === high) return sorted[low];
+  const weight = pos - low;
+  return sorted[low] * (1 - weight) + sorted[high] * weight;
+}
+
+export function buySizeThreshold(trades) {
+  const amounts = [];
+  for (const trade of trades || []) {
+    if (String(trade.side || "").toUpperCase() !== "BUY") continue;
+    const size = finite(trade.size);
+    const price = finite(trade.price);
+    if (!(size > 0)) continue;
+    const usdc = price * size;
+    if (!(usdc > DUST)) continue;
+    amounts.push(usdc);
+  }
+  amounts.sort((a, b) => a - b);
+  const count = amounts.length;
+  const median = quantileSorted(amounts, 0.5);
+  const p75 = quantileSorted(amounts, 0.75);
+  const p90 = quantileSorted(amounts, 0.9);
+  const above = p90 == null ? 0 : amounts.filter((amount) => amount > p90).length;
+  const ratio = median > DUST && p90 != null ? p90 / median : null;
+  return {
+    count,
+    median,
+    p75,
+    p90,
+    above,
+    aboveShare: count > 0 ? above / count : 0,
+    ratio,
+    separates: ratio != null && ratio >= 2,
+  };
+}
+
+function marketInfoOf(marketInfo, conditionId) {
+  const id = String(conditionId || "").toLowerCase();
+  if (!marketInfo) return null;
+  if (typeof marketInfo.get === "function") return marketInfo.get(id) || null;
+  return marketInfo[id] || null;
+}
+
+function timeWeightedQuantile(spans, p) {
+  const total = spans.reduce((sum, span) => sum + span.duration, 0);
+  if (!(total > 0)) return null;
+  const ordered = [...spans].sort((a, b) => a.level - b.level);
+  const target = total * p;
+  let covered = 0;
+  for (const span of ordered) {
+    covered += span.duration;
+    if (covered >= target - DUST) return span.level;
+  }
+  return ordered[ordered.length - 1].level;
+}
+
+export function copyCapitalUsage(trades, marketInfo, options = {}) {
+  const ratio = Number(options.ratioPercent) / 100;
+  if (!(ratio > 0) || !Number.isFinite(ratio)) {
+    return { ready: false, peak: null, peakAt: null, current: null, p50: null, p75: null, p90: null, copied: 0, skipped: 0, buys: 0 };
+  }
+  const minimum = options.minimum == null || options.minimum === "" ? null : Number(options.minimum);
+  const hasMin = minimum != null && Number.isFinite(minimum);
+
+  const rows = [];
+  for (const trade of trades || []) {
+    const side = String(trade.side || "").toUpperCase();
+    if (side !== "BUY" && side !== "SELL") continue;
+    const size = finite(trade.size);
+    const price = finite(trade.price);
+    const timestamp = finite(trade.timestamp);
+    const conditionId = String(trade.conditionId || "").toLowerCase();
+    if (!(size > 0) || !conditionId || !(timestamp > 0)) continue;
+    rows.push({ side, size, price, timestamp, conditionId, outcome: trade.outcome || "" });
+  }
+
+  const positions = new Map();
+  const conditions = new Set();
+  let occupied = 0;
+  let peak = 0;
+  let peakAt = null;
+  let copied = 0;
+  let skipped = 0;
+  let buys = 0;
+  const spans = [];
+  let markTime = null;
+  let markLevel = null;
+
+  function mark(time) {
+    if (copied === 0) return;
+    if (markTime == null) {
+      markTime = time;
+      markLevel = occupied;
+      return;
+    }
+    if (!(time > markTime)) {
+      markLevel = occupied;
+      return;
+    }
+    if (Math.abs(occupied - markLevel) <= DUST) return;
+    spans.push({ level: markLevel, duration: time - markTime });
+    markTime = time;
+    markLevel = occupied;
+  }
+
+  function addOccupied(delta, time) {
+    occupied += delta;
+    if (Math.abs(occupied) <= DUST) occupied = 0;
+    if (occupied > peak + DUST) {
+      peak = occupied;
+      peakAt = time;
+    }
+  }
+
+  function ensure(trade) {
+    const key = `${trade.conditionId}\0${trade.outcome}`;
+    let position = positions.get(key);
+    if (!position) {
+      position = { lots: [], conditionId: trade.conditionId };
+      positions.set(key, position);
+    }
+    return position;
+  }
+
+  const events = [];
+  for (const trade of rows) {
+    conditions.add(trade.conditionId);
+    events.push({ time: trade.timestamp, kind: "trade", order: trade.side === "BUY" ? 0 : 1, trade });
+  }
+  for (const conditionId of conditions) {
+    const info = marketInfoOf(marketInfo, conditionId);
+    if (!info?.settled) continue;
+    const last = rows.reduce((best, trade) => (trade.conditionId === conditionId ? Math.max(best, trade.timestamp) : best), 0);
+    const settledAt = Number(info.settledAt);
+    const time = Number.isFinite(settledAt) && settledAt > 0 ? settledAt : last;
+    events.push({ time, kind: "settle", order: 2, conditionId });
+  }
+  events.sort((a, b) => a.time - b.time || a.order - b.order);
+
+  for (const event of events) {
+    if (event.kind === "settle") {
+      for (const position of positions.values()) {
+        if (position.conditionId !== event.conditionId) continue;
+        const cost = position.lots.reduce((sum, lot) => sum + lot.cost, 0);
+        position.lots = [];
+        if (cost > DUST) addOccupied(-cost, event.time);
+      }
+      mark(event.time);
+      continue;
+    }
+    const trade = event.trade;
+    if (trade.side === "BUY") {
+      buys += 1;
+      const notional = trade.price * trade.size;
+      if (!(notional > DUST) || (hasMin && notional < minimum)) {
+        skipped += 1;
+        mark(trade.timestamp);
+        continue;
+      }
+      const cost = notional * ratio;
+      const shares = trade.size * ratio;
+      if (!(cost > DUST) || !(shares > DUST)) {
+        skipped += 1;
+        mark(trade.timestamp);
+        continue;
+      }
+      copied += 1;
+      ensure(trade).lots.push({ size: shares, cost });
+      addOccupied(cost, trade.timestamp);
+      mark(trade.timestamp);
+      continue;
+    }
+    const position = positions.get(`${trade.conditionId}\0${trade.outcome}`);
+    if (position) {
+      let remaining = trade.size * ratio;
+      while (remaining > DUST && position.lots.length) {
+        const lot = position.lots[0];
+        const take = Math.min(lot.size, remaining);
+        const costTake = takeCost(lot, take);
+        lot.size -= take;
+        lot.cost -= costTake;
+        remaining -= take;
+        if (lot.size <= DUST) position.lots.shift();
+        if (costTake > DUST) addOccupied(-costTake, trade.timestamp);
+      }
+    }
+    mark(trade.timestamp);
+  }
+
+  const end = Number(options.nowSeconds);
+  const until = Number.isFinite(end) ? end : Date.now() / 1000;
+  if (markTime != null && until > markTime) spans.push({ level: markLevel, duration: until - markTime });
+
+  return {
+    ready: true,
+    peak,
+    peakAt,
+    current: occupied,
+    p50: timeWeightedQuantile(spans, 0.5),
+    p75: timeWeightedQuantile(spans, 0.75),
+    p90: timeWeightedQuantile(spans, 0.9),
+    copied,
+    skipped,
+    buys,
+  };
+}
+
 export function tradesWithinDays(trades, days, nowSeconds = Date.now() / 1000) {
   if (!(days > 0)) return trades;
   const cutoff = nowSeconds - days * 86400;

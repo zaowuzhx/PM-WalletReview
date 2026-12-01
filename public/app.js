@@ -1,5 +1,5 @@
 import { loadReport } from "./api.js";
-import { combinePriceBuckets, computeReport, marketActivity, marketDomain, parseAddress, sharedMarketOverlap, tradesAboveNotional, tradesWithinDays } from "./metrics.js";
+import { buySizeThreshold, combinePriceBuckets, computeReport, copyCapitalUsage, marketActivity, marketDomain, parseAddress, sharedMarketOverlap, tradesAboveNotional, tradesWithinDays } from "./metrics.js";
 import { COPY_DELAY_SECONDS, COPY_WINDOW_SECONDS } from "./slippage.js";
 
 const form = document.querySelector("#search");
@@ -32,6 +32,8 @@ let currentData = null;
 let fullStats = null;
 let selectedDomains = [];
 let selectedPriceIndexes = [];
+let copyRatioInput = "";
+let copySkipInput = "";
 let priceBucketStats = null;
 let minNotional = null;
 let maxNotional = null;
@@ -902,6 +904,144 @@ function renderAmountTable(rows, countLabel) {
   `;
 }
 
+function formatMultiple(value) {
+  return value.toLocaleString("zh-CN", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
+
+function renderCopyThreshold(data, domains) {
+  const days = windowDays > 0 ? windowDays : 90;
+  const row = buySizeThreshold(scopedTrades(data, domains, days, null, null));
+  const windowLabel = windowDays > 0 ? `最近 ${windowDays} 天` : "最近 90 天";
+  const cutoff = Date.now() / 1000 - days * 86400;
+  const shortWindow = data.hasMore && data.from != null && data.from > cutoff;
+  const scope = [
+    windowDays > 0 ? "跟着页头所选的时间范围。" : "页头选「全部」时，这一栏仍用最近 90 天。",
+    domains.length ? "只统计所选领域。" : "",
+    "页头的单笔金额筛选不参与。",
+    shortWindow ? `已加载的成交最早只到 ${clock.format(data.from * 1000)}，没有覆盖完整的 ${days} 天。` : "",
+  ].filter(Boolean).join("");
+  const moneyOrDash = (value) => (value == null ? "—" : money.format(value));
+  let reading = "这段里没有买入。";
+  if (row.count) {
+    const parts = [`${windowLabel}共 ${row.count.toLocaleString("zh-CN")} 笔买入。`];
+    if (row.p90 != null) {
+      parts.push(`大于 ${money.format(row.p90)} 的有 ${row.above.toLocaleString("zh-CN")} 笔（${percent.format(row.aboveShare)}）。`);
+    }
+    if (row.ratio != null) {
+      const gap = row.separates ? "单笔大小能区分大单。" : "单笔金额拉得不够开。";
+      parts.push(`90 分位是中位数的 ${formatMultiple(row.ratio)} 倍，${gap}`);
+    }
+    if (row.count < 20) parts.push("买入不到 20 笔，90 分位还不稳定。");
+    reading = parts.join("");
+  }
+  return `
+    <section class="panel" id="copy-size">
+      <header>
+        <h3>单笔跟单门槛</h3>
+        <p>按每一笔买入计算，金额是价格 × 份额，卖出不计。中位数是这个地址平常的一笔。75 分位表示大约四分之一的买入比它更大。90 分位表示大约一成比它更大，跟单可以设成大于这个金额。90 分位达到中位数的 2 倍，才算单笔大小能区分大单。${scope}</p>
+      </header>
+      <div class="split three">
+        <div>
+          <span class="label">90 分位</span>
+          <strong class="num date">${moneyOrDash(row.p90)}</strong>
+          <p class="muted">跟单门槛</p>
+        </div>
+        <div>
+          <span class="label">75 分位</span>
+          <strong class="num date">${moneyOrDash(row.p75)}</strong>
+          <p class="muted">比平时大</p>
+        </div>
+        <div>
+          <span class="label">中位数</span>
+          <strong class="num date">${moneyOrDash(row.median)}</strong>
+          <p class="muted">平常的一笔</p>
+        </div>
+      </div>
+      <p class="copy-read">${escapeHtml(reading)}</p>
+    </section>
+  `;
+}
+
+function copyCapitalTrades(data, domains) {
+  return scopedTrades(data, domains, windowDays > 0 ? windowDays : null, null, null);
+}
+
+function copyCapitalNumbers() {
+  const ratioText = copyRatioInput.trim();
+  const skipText = copySkipInput.trim();
+  const ratioPercent = ratioText === "" ? null : Number(ratioText);
+  const minimum = skipText === "" ? null : Number(skipText);
+  const ratioReady = ratioPercent != null && Number.isFinite(ratioPercent) && ratioPercent > 0;
+  const minimumReady = minimum == null || (Number.isFinite(minimum) && minimum >= 0);
+  return { ratioPercent, minimum, ratioReady, minimumReady };
+}
+
+function copyCapitalResult(data, domains) {
+  const { ratioPercent, minimum, ratioReady, minimumReady } = copyCapitalNumbers();
+  if (!ratioReady || !minimumReady) {
+    const text = !minimumReady
+      ? "小于多少元不跟单，要填 0 或正数。留空表示每笔买入都跟。"
+      : "填写大于 0 的跟单比例后，这里显示最高占用资金。10 表示跟对方每笔金额的 10%。";
+    return `<p class="copy-read">${escapeHtml(text)}</p>`;
+  }
+  const usage = copyCapitalUsage(copyCapitalTrades(data, domains), data.marketInfo, { ratioPercent, minimum });
+  const when = usage.peakAt ? `峰值出现在 ${clock.format(usage.peakAt * 1000)}。` : "";
+  const skipped = minimum != null && minimum > 0
+    ? `小于 ${money.format(minimum)} 跳过 ${usage.skipped.toLocaleString("zh-CN")} 笔。`
+    : `每笔买入都跟，共 ${usage.buys.toLocaleString("zh-CN")} 笔。`;
+  const band = (value) => (value == null ? "—" : money.format(value));
+  return `
+    <strong class="num hero">${money.format(usage.peak || 0)}</strong>
+    <p class="muted">最高占用资金</p>
+    <div class="split three">
+      <div>
+        <span class="label">90 分位</span>
+        <strong class="num date">${band(usage.p90)}</strong>
+        <p class="muted">九成时间不超过</p>
+      </div>
+      <div>
+        <span class="label">75 分位</span>
+        <strong class="num date">${band(usage.p75)}</strong>
+        <p class="muted">四分之三时间不超过</p>
+      </div>
+      <div>
+        <span class="label">50 分位</span>
+        <strong class="num date">${band(usage.p50)}</strong>
+        <p class="muted">一半时间不超过</p>
+      </div>
+    </div>
+    <p class="copy-read">当前仍占用 ${money.format(usage.current || 0)}。跟了 ${usage.copied.toLocaleString("zh-CN")} 笔。${skipped}${when}</p>
+  `;
+}
+
+function renderCopyCapital(data, domains) {
+  const scope = [
+    windowDays > 0 ? `跟着页头所选的最近 ${windowDays} 天。` : "按已加载的全部成交计算。",
+    domains.length ? "只统计所选领域。" : "",
+    "页头的单笔金额筛选不参与。",
+    data.hasMore ? "更早的成交不在已加载的记录里，峰值只覆盖这一段。" : "",
+  ].filter(Boolean).join("");
+  return `
+    <section class="panel" id="copy-capital">
+      <header>
+        <h3>跟单资金占用</h3>
+        <p>按比例跟每一笔买入，金额是对方这笔的价格 × 份额。小于设定金额的买入不跟。占用按跟到的成本计：买入增加，卖出按先进先出释放对应成本，市场结算后剩余仓位也释放。最高占用是这段时间里同时压着的资金峰值。50、75、90 分位按占用持续的时间计算，从第一笔跟到的买入算到现在，中间空仓也计入。90 分位表示九成时间里占用不超过这个数。卖出价格不影响占用。${scope}</p>
+      </header>
+      <form class="copy-capital-form" data-copy-capital>
+        <label>跟单比例
+          <input data-copy-ratio type="number" min="0" step="any" inputmode="decimal" value="${escapeHtml(copyRatioInput)}" placeholder="10">
+          <span>%</span>
+        </label>
+        <label>小于
+          <input data-copy-min type="number" min="0" step="any" inputmode="decimal" value="${escapeHtml(copySkipInput)}" placeholder="不限">
+          <span>元的不跟单</span>
+        </label>
+      </form>
+      <div id="copy-capital-result">${copyCapitalResult(data, domains)}</div>
+    </section>
+  `;
+}
+
 function renderAmountBuckets(stats) {
   const buckets = stats.amountBuckets || { markets: [], trades: [] };
   return `
@@ -1108,6 +1248,10 @@ function render(data, full, view, domain, scroll) {
 
     ${renderPriceBuckets(stats)}
 
+    ${renderCopyThreshold(data, domain)}
+
+    ${renderCopyCapital(data, domain)}
+
     ${renderAmountBuckets(stats)}
 
     ${renderPerformance(data, stats, domain)}
@@ -1123,6 +1267,8 @@ function render(data, full, view, domain, scroll) {
         <li>领域只取 Gamma 事件上的标签，并且只分成五类。政治包含政治、国际、地缘政治、选举；加密、天气、体育各自单独一类。其余都归入其他。不使用市场自己的标签。</li>
         <li>市场领域上面的标签，或领域栏里的一行，都可以多选。页头的成交、市场、时间范围，以及下面的买入、持仓、盈亏、价格分布、金额分布和前十名，都只重算所选领域。盈利占比和成交占比的分母换成所选领域自己的合计。再点一次移出该领域，点「全部」回到全部领域。注册日期不随领域变化。领域栏本身始终按全部领域计算。</li>
         <li>买入价格分布只统计买入。价格每 0.20 一档：小于 0.20，然后 0.20–0.40、0.40–0.60，以此类推。正好等于分界价格时归入下一档，1.00 仍算在 0.80–1.00。金额是价格 × 份额，占比的分母是当前范围内全部买入金额。均价是该档买入成交额 ÷ 买入份额。胜率按市场算：这一档里有过买入的市场里，已结束且赚钱的占比。未结束不进分母。同一市场的买入落在多档时，每一档都计入。期望 = (1 − 均价) × 胜率 − 均价 × (1 − 胜率)。价格档可以多选。选中两档及以上后，金额和笔数相加，均价仍按份额加权，占比的分母仍是全部买入金额。胜率把这些档里出现过的市场并成一份，同一个市场只算一次。金额分档不并入这个结果。每个价格带再按其中最大的一笔买入分成五档，每 20% 一档。金额范围是该档的美元区间，均额是其中买入金额合计 ÷ 笔数，笔数占比的分母是这个价格带的买入笔数。正好等于 20%、40%、60%、80% 时归入下一档，最大的一笔留在 80–100%。胜率仍按市场算，同一市场的不同买入可以落在多个金额区间。金额分档的期望用这一档自己的均价和胜率。</li>
+        <li>单笔跟单门槛只统计买入，金额是这一笔的价格 × 份额。中位数、75 分位、90 分位按笔数插值。大于 90 分位的笔数，是严格大于这个金额的买入。90 分位达到中位数的 2 倍，记为单笔大小能区分大单。页头时间选「全部」时，这一栏用最近 90 天；选了 30、60、90、180 天就用那个范围。领域筛选生效。页头的单笔金额筛选不参与，避免门槛被自己的筛选抬高。已加载的成交如果盖不满这段时间，就只统计已有的部分，并在这一栏写明。买入不到 20 笔时，90 分位不稳定。</li>
+        <li>跟单资金占用按设定的比例缩放每一笔买入。10 表示跟对方金额的 10%。小于设定金额的买入不跟，等于设定金额的要跟；留空表示每笔都跟。占用是已经跟到、还没卖出、也还没结算的成本。卖出按同一结果代币先进先出，释放被卖掉份额的成本，不按卖出价格计算。市场结算时，该市场剩余仓位的成本一并释放；没有结算时间的，用该市场最后一笔成交的时间。最高占用是这段过程里占用资金的峰值。50、75、90 分位按占用持续的时间加权：一段水平维持越久，权重越大。计时从第一笔跟到的买入到现在，中间空仓也计入，第一笔之前的日子不计入。页头选了时间范围就只看那段，选「全部」则用已加载的全部成交。领域筛选生效。页头的单笔金额筛选不参与。</li>
         <li>买入金额分布只统计买入，卖出不计入。市场按该市场全部买入合计，交易按每一笔买入。两张表各自用当前范围内的最大买入金额做 100%，每 20% 一档。正好等于 20%、40%、60%、80% 时归入下一档，最大的一笔留在 80–100%。没有买入的市场不计入市场数。均额是该区间买入金额合计 ÷ 市场数或笔数。胜率口径与价格分布相同。期望口径也相同，均价是该区间买入成交额 ÷ 买入份额。按市场时，市场只在自己的金额档里；按交易时，这一档里有过买入的市场计入该档。</li>
         <li>单笔买入可以填一个范围。只填左边表示大于该金额，只填右边表示小于该金额，两个都填表示大于左边并且小于右边。金额是价格 × 份额。卖出不计入，等于边界不算。清除或两边都留空后恢复全部成交。</li>
         <li>时间范围和金额筛选同一层。可选最近 30、60、90、180 天，从现在往前算，只保留这段时间里的成交。点「全部」取消时间限制。它和金额筛选可以一起用：先按时间留下成交，再按单笔买入范围筛选。已加载的成交如果盖不满所选天数，就只统计已有的部分。注册日期不随时间变化。</li>
@@ -1953,9 +2099,22 @@ async function analyze(raw, options = {}) {
 }
 
 report.addEventListener("submit", (event) => {
+  if (event.target.closest("[data-copy-capital]")) {
+    event.preventDefault();
+    return;
+  }
   if (!event.target.closest("[data-amount-filter]")) return;
   event.preventDefault();
   applyMinNotional();
+});
+
+report.addEventListener("input", (event) => {
+  if (event.target.closest("[data-copy-ratio]")) copyRatioInput = event.target.value;
+  else if (event.target.closest("[data-copy-min]")) copySkipInput = event.target.value;
+  else return;
+  const host = report.querySelector("#copy-capital-result");
+  if (!host || !currentData) return;
+  host.innerHTML = copyCapitalResult(currentData, selectedDomains);
 });
 
 report.addEventListener("click", (event) => {

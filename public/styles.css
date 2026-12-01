@@ -412,6 +412,30 @@ button.price-pick[aria-pressed="true"] {
 
 .price-merge .split { margin-top: 8px; margin-bottom: 8px; }
 
+.copy-read { margin: 4px 0 0; }
+
+.copy-capital-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  margin-top: 14px;
+}
+
+.copy-capital-form label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.copy-capital-form input {
+  width: 96px;
+  flex: none;
+  border: 1px solid var(--ink);
+  padding: 8px 10px;
+}
+
 .price-label { font-size: 14px; font-variant-numeric: tabular-nums; }
 
 .price-amount, .price-avg, .price-share, .price-count, .price-win, .price-edge {

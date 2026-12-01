@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   buyAmountBuckets,
   buyPriceBuckets,
+  buySizeThreshold,
   combinePriceBuckets,
+  copyCapitalUsage,
   priceExpectation,
   computeReport,
   domainForMarket,
@@ -113,6 +115,81 @@ test("buy amount is grouped by price in steps of 0.2", () => {
   const total = 1.9 + 2 + 2 + 4 + 1.2;
   assert.ok(Math.abs(rows.reduce((sum, row) => sum + row.usdc, 0) - total) < 1e-9);
   assert.ok(Math.abs(rows.reduce((sum, row) => sum + row.share, 0) - 1) < 1e-9);
+});
+
+test("copy capital peaks while positions overlap and releases cost on sell or settlement", () => {
+  const trades = [
+    { conditionId: "A", outcome: "Yes", side: "BUY", price: 0.5, size: 100, timestamp: 10 },
+    { conditionId: "A", outcome: "Yes", side: "BUY", price: 0.5, size: 200, timestamp: 20 },
+    { conditionId: "A", outcome: "Yes", side: "SELL", price: 0.9, size: 100, timestamp: 30 },
+    { conditionId: "B", outcome: "Yes", side: "BUY", price: 0.4, size: 100, timestamp: 50 },
+  ];
+  const info = new Map([
+    ["a", { settled: true, settledAt: 40 }],
+    ["b", { settled: false, settledAt: null }],
+  ]);
+  const open = copyCapitalUsage(trades, info, { ratioPercent: 10, nowSeconds: 100 });
+  assert.equal(open.ready, true);
+  assert.ok(Math.abs(open.peak - 15) < 1e-9);
+  assert.equal(open.peakAt, 20);
+  assert.ok(Math.abs(open.current - 4) < 1e-9);
+  assert.equal(open.copied, 3);
+  assert.equal(open.skipped, 0);
+  assert.ok(Math.abs(open.p50 - 4) < 1e-9);
+  assert.ok(Math.abs(open.p75 - 5) < 1e-9);
+  assert.ok(Math.abs(open.p90 - 15) < 1e-9);
+
+  const filtered = copyCapitalUsage(trades, info, { ratioPercent: 10, minimum: 60 });
+  assert.ok(Math.abs(filtered.peak - 10) < 1e-9);
+  assert.ok(Math.abs(filtered.current) < 1e-9);
+  assert.equal(filtered.copied, 1);
+  assert.equal(filtered.skipped, 2);
+
+  const boundary = copyCapitalUsage(trades, info, { ratioPercent: 10, minimum: 50 });
+  assert.equal(boundary.copied, 2);
+  assert.equal(boundary.skipped, 1);
+  assert.equal(copyCapitalUsage(trades, info, {}).ready, false);
+});
+
+test("copy capital percentiles weight the time each level lasts", () => {
+  const held = copyCapitalUsage([
+    { conditionId: "A", outcome: "Yes", side: "BUY", price: 1, size: 10, timestamp: 1 },
+    { conditionId: "A", outcome: "Yes", side: "BUY", price: 1, size: 90, timestamp: 91 },
+  ], new Map(), { ratioPercent: 100, nowSeconds: 101 });
+  assert.ok(Math.abs(held.peak - 100) < 1e-9);
+  assert.ok(Math.abs(held.p50 - 10) < 1e-9);
+  assert.ok(Math.abs(held.p75 - 10) < 1e-9);
+  assert.ok(Math.abs(held.p90 - 10) < 1e-9);
+
+  const flat = copyCapitalUsage([
+    { conditionId: "A", outcome: "Yes", side: "BUY", price: 1, size: 10, timestamp: 10 },
+  ], new Map([["a", { settled: true, settledAt: 20 }]]), { ratioPercent: 100, nowSeconds: 110 });
+  assert.ok(Math.abs(flat.peak - 10) < 1e-9);
+  assert.ok(Math.abs(flat.current) < 1e-9);
+  assert.ok(Math.abs(flat.p50) < 1e-9);
+  assert.ok(Math.abs(flat.p90) < 1e-9);
+});
+
+test("single-buy copy threshold uses the upper tail of each fill", () => {
+  const trades = [5, 10, 20, 30, 40, 50, 100, 200, 300, 400, 2000].map((size) => ({ side: "BUY", price: 1, size }));
+  trades.push({ side: "SELL", price: 1, size: 9000 });
+  trades.push({ side: "BUY", price: 0, size: 100 });
+  const row = buySizeThreshold(trades);
+  assert.equal(row.count, 11);
+  assert.equal(row.median, 50);
+  assert.equal(row.p75, 250);
+  assert.equal(row.p90, 400);
+  assert.equal(row.above, 1);
+  assert.ok(Math.abs(row.aboveShare - 1 / 11) < 1e-9);
+  assert.equal(row.ratio, 8);
+  assert.equal(row.separates, true);
+  const tight = buySizeThreshold([10, 12, 14, 16, 18, 20, 22, 24].map((size) => ({ side: "BUY", price: 1, size })));
+  assert.equal(tight.separates, false);
+  assert.ok(tight.ratio < 2);
+  const empty = buySizeThreshold([]);
+  assert.equal(empty.count, 0);
+  assert.equal(empty.p90, null);
+  assert.equal(empty.separates, false);
 });
 
 test("combined price bands weight the average and count a market once", () => {
