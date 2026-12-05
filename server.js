@@ -11,11 +11,13 @@ const types = {
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
 };
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || "/", "http://127.0.0.1");
-  const raw = url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname);
+  let raw = url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname);
+  if (raw.endsWith("/")) raw += "index.html";
   const file = path.normalize(path.join(root, raw));
   if (!file.startsWith(root)) {
     res.writeHead(403);

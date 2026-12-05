@@ -1,0 +1,819 @@
+const CAT_LABEL = {
+  elections: "选举",
+  tweets_mentions: "推文 / 提及",
+  geopolitics: "地缘",
+  other: "其他政治",
+  recurring: "重复性日程",
+  art: "艺术",
+  weather: "天气",
+  pop_culture: "流行文化",
+};
+
+const POLITICS = new Set(["elections", "tweets_mentions", "geopolitics", "other", "recurring"]);
+const EXTRA_URL = {
+  art: "quotes-art.json",
+  weather: "quotes-weather.json",
+  pop_culture: "quotes-pop.json",
+};
+const extraLoaded = new Set();
+let extraLoading = null;
+
+const ORDER_PAGE_SIZE = 20;
+let orderPage = 1;
+let orderFilter = "all";
+let exportOrders = [];
+
+function csvCell(value) {
+  return `"${String(value ?? "").replace(/"/g, '""')}"`;
+}
+
+function downloadOrders(orders) {
+  const header = ["结算", "市场", "链接", "答案", "买入时间", "买入价", "出场", "净盈亏", "市场成交额"];
+  const lines = [header.join(",")];
+  for (const t of orders) {
+    lines.push([
+      dayKey(t.closed),
+      t.q,
+      t.u || "",
+      t.outcome,
+      timeKey(t.entry),
+      t.price.toFixed(3),
+      t.exitLabel,
+      Number(t.net).toFixed(2),
+      Math.round(t.v),
+    ].map(csvCell).join(","));
+  }
+  const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const link = document.createElement("a");
+  const name = orderFilter === "win" ? "盈利" : orderFilter === "loss" ? "亏损" : "全部";
+  link.href = URL.createObjectURL(blob);
+  link.download = `订单-${name}.csv`;
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+let strategy = "hold";
+
+const $ = (id) => document.getElementById(id);
+let DATA = null;
+
+function money(n) {
+  const v = Math.round(n);
+  const text = Math.abs(v).toLocaleString("zh-CN");
+  if (v > 0) return `+${text}`;
+  if (v < 0) return `-${text}`;
+  return "0";
+}
+
+function dollars(n) {
+  return Math.round(n).toLocaleString("zh-CN");
+}
+
+function pct(n) {
+  return `${(n * 100).toFixed(1)}%`;
+}
+
+function cls(n) {
+  return n > 0.5 ? "pos" : n < -0.5 ? "neg" : "";
+}
+
+function dayKey(ts) {
+  return new Date(ts * 1000).toISOString().slice(0, 10);
+}
+
+function timeKey(ts) {
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+
+function monthKey(ts) {
+  return new Date(ts * 1000).toISOString().slice(0, 7);
+}
+
+function parseBankrolls(text) {
+  return text
+    .split(/[,，\s]+/)
+    .map((x) => Number(x))
+    .filter((x) => Number.isFinite(x) && x > 0);
+}
+
+function selectTrades() {
+  const exitMode = strategy === "exit";
+  const profitExit = exitMode && $("sell-mode").value === "profit";
+  const day = exitMode ? $("buy-days").value : $("days").value;
+  const lo = Number(exitMode ? $("buy-lo").value : $("lo").value);
+  const hi = Number(exitMode ? $("buy-hi").value : $("hi").value);
+  const sellDay = $("sell-days").value;
+  const sellLo = Number($("sell-lo").value);
+  const sellHi = Number($("sell-hi").value);
+  const profitPct = Number($("profit-pct").value);
+  const stake = Number($("stake").value);
+  const minVol = Number($("volume").value) || 0;
+  const cat = $("category").value;
+  const feesOn = $("fees").checked;
+  const from = $("from").value;
+  const to = $("to").value;
+  if (!(lo < hi) || !(stake > 0)) return { error: "买入价格区间或每笔金额填得不对。", trades: [] };
+  if (profitExit && !(profitPct >= 0)) return { error: "盈利百分比要大于或等于 0。", trades: [] };
+  if (exitMode && !profitExit && !(sellLo < sellHi)) return { error: "卖出价格区间填得不对。", trades: [] };
+  if (exitMode && !profitExit && !(Number(sellDay) < Number(day))) {
+    return { error: "卖出要晚于买入，结算前天数要填得更小。", trades: [] };
+  }
+
+  const trades = [];
+  let covered = 0;
+  let soldCount = 0;
+  for (const market of DATA.markets) {
+    const hasDay = market.o.some((leg) => leg[2][day] && leg[2][day].length);
+    if (!hasDay) continue;
+    if (cat === "all" ? !POLITICS.has(market.c) : market.c !== cat) continue;
+    if (market.v < minVol) continue;
+    const closedDay = dayKey(market.t);
+    if (from && closedDay < from) continue;
+    if (to && closedDay > to) continue;
+    covered += 1;
+    for (const [name, settle, series] of market.o) {
+      const point = firstInBand(series[day], lo, hi);
+      if (!point) continue;
+      const price = point[0];
+      const shares = stake / price;
+      const entryFee = feesOn ? stake * market.f * (1 - price) : 0;
+      let sold = false;
+      let exitFee = 0;
+      let exitAt = market.t;
+      let exitLabel = "持有到结算";
+      let payout = shares * settle;
+      if (exitMode) {
+        const sellPoint = profitExit
+          ? firstProfit(series, Number(day), point[1], price, profitPct)
+          : firstInBand(series[sellDay], sellLo, sellHi);
+        if (sellPoint) {
+          sold = true;
+          soldCount += 1;
+          const sellPrice = sellPoint[0];
+          exitAt = sellPoint[1];
+          exitFee = feesOn ? shares * market.f * sellPrice * (1 - sellPrice) : 0;
+          payout = shares * sellPrice;
+          exitLabel = `提前卖出 ${sellPrice.toFixed(3)}`;
+        }
+      }
+      const fee = entryFee + exitFee;
+      const gross = payout - stake;
+      const net = gross - fee;
+      trades.push({
+        id: market.id,
+        q: market.q,
+        u: market.u || "",
+        e: market.e,
+        c: market.c,
+        v: market.v,
+        closed: market.t,
+        entry: point[1],
+        exitAt,
+        outcome: name,
+        price,
+        settle,
+        sold,
+        exitLabel,
+        won: exitMode ? net > 0 : settle >= 0.99,
+        stake,
+        entryFee,
+        fee,
+        shares,
+        cashBack: payout - exitFee,
+        gross,
+        net,
+      });
+    }
+  }
+  return { trades, covered, lo, hi, day, soldCount };
+}
+
+function simulate(trades, bankroll) {
+  const events = [];
+  trades.forEach((row, i) => {
+    events.push({ t: row.entry, kind: 1, vol: -row.v, i, row });
+    events.push({ t: row.exitAt, kind: 0, vol: 0, i, row });
+  });
+  events.sort((a, b) => a.t - b.t || a.kind - b.kind || a.vol - b.vol || a.i - b.i);
+  let cash = bankroll;
+  const locked = new Map();
+  const takenRows = [];
+  let wins = 0;
+  let losses = 0;
+  for (const ev of events) {
+    if (ev.kind === 0) {
+      const payout = locked.get(ev.row);
+      if (payout === undefined) continue;
+      locked.delete(ev.row);
+      cash += payout;
+      continue;
+    }
+    const cost = ev.row.stake + ev.row.entryFee;
+    if (cash < cost) continue;
+    cash -= cost;
+    locked.set(ev.row, ev.row.cashBack);
+    takenRows.push(ev.row);
+    if (ev.row.won) wins += 1;
+    else losses += 1;
+  }
+  return {
+    start: bankroll,
+    final: cash,
+    profit: cash - bankroll,
+    taken: takenRows.length,
+    skipped: trades.length - takenRows.length,
+    wins,
+    losses,
+    takenRows,
+  };
+}
+
+function capitalUse(trades, fromIso, toIso) {
+  if (!trades.length || !fromIso || !toIso) return null;
+  const fromMs = Date.parse(`${fromIso}T00:00:00Z`);
+  const toMs = Date.parse(`${toIso}T00:00:00Z`) + 86400000;
+  if (!(toMs > fromMs)) return null;
+
+  const events = [];
+  for (const row of trades) {
+    const cost = row.stake + (row.entryFee || 0);
+    const entry = row.entry * 1000;
+    const exit = row.exitAt * 1000;
+    if (!(exit > entry) || !(cost > 0)) continue;
+    events.push({ t: entry, d: cost });
+    events.push({ t: exit, d: -cost });
+  }
+  events.sort((a, b) => a.t - b.t || a.d - b.d);
+
+  const months = [];
+  let y = new Date(fromMs).getUTCFullYear();
+  let m = new Date(fromMs).getUTCMonth();
+  const last = new Date(toMs - 1);
+  const endY = last.getUTCFullYear();
+  const endM = last.getUTCMonth();
+  while (y < endY || (y === endY && m <= endM)) {
+    months.push({
+      lo: Math.max(Date.UTC(y, m, 1), fromMs),
+      hi: Math.min(Date.UTC(y, m + 1, 1), toMs),
+      integral: 0,
+    });
+    m += 1;
+    if (m === 12) {
+      m = 0;
+      y += 1;
+    }
+  }
+
+  const cuts = new Set([fromMs, toMs]);
+  for (const ev of events) {
+    if (ev.t > fromMs && ev.t < toMs) cuts.add(ev.t);
+  }
+  for (const month of months) {
+    if (month.lo > fromMs && month.lo < toMs) cuts.add(month.lo);
+    if (month.hi > fromMs && month.hi < toMs) cuts.add(month.hi);
+  }
+  const points = [...cuts].sort((a, b) => a - b);
+
+  let open = 0;
+  let ei = 0;
+  while (ei < events.length && events[ei].t <= fromMs) {
+    open += events[ei].d;
+    ei += 1;
+  }
+  let peak = Math.max(0, open);
+
+  for (let p = 0; p < points.length - 1; p += 1) {
+    const t0 = points[p];
+    const t1 = points[p + 1];
+    const level = Math.max(0, open);
+    if (level > peak) peak = level;
+    if (level > 0) {
+      for (const month of months) {
+        const lo = Math.max(month.lo, t0);
+        const hi = Math.min(month.hi, t1);
+        if (hi > lo) month.integral += level * (hi - lo);
+      }
+    }
+    while (ei < events.length && events[ei].t === t1 && t1 < toMs) {
+      open += events[ei].d;
+      ei += 1;
+    }
+  }
+
+  const active = months.filter((month) => month.integral > 0);
+  const used = active.length ? active : months;
+  let sum = 0;
+  for (const month of used) {
+    const dur = month.hi - month.lo;
+    sum += dur > 0 ? month.integral / dur : 0;
+  }
+  return {
+    peak,
+    monthlyAvg: used.length ? sum / used.length : 0,
+    months: used.length,
+  };
+}
+
+function peakOpen(trades) {
+  const events = [];
+  for (const row of trades) {
+    events.push([row.entry, 1]);
+    events.push([row.exitAt, -1]);
+  }
+  events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let open = 0;
+  let peak = 0;
+  for (const [, d] of events) {
+    open += d;
+    if (open > peak) peak = open;
+  }
+  return peak;
+}
+
+function fillTable(table, rows) {
+  const body = table.querySelector("tbody");
+  body.replaceChildren();
+  for (const cells of rows) {
+    const tr = document.createElement("tr");
+    cells.forEach((cell, i) => {
+      const td = document.createElement("td");
+      if (i === 0) td.className = "left";
+      if (cell && cell.href) {
+        const link = document.createElement("a");
+        link.href = cell.href;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = cell.text;
+        td.appendChild(link);
+        td.classList.add("left");
+      } else if (cell && cell.html !== undefined) {
+        td.innerHTML = cell.html;
+        if (cell.cls) td.classList.add(cell.cls);
+      } else {
+        td.textContent = cell;
+      }
+      tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  }
+}
+
+function firstInBand(points, lo, hi) {
+  if (!points) return null;
+  for (const point of points) {
+    if (point[0] > lo && point[0] < hi) return point;
+  }
+  return null;
+}
+
+function firstProfit(series, buyDay, buyTick, buyPrice, pct) {
+  const threshold = buyPrice * (1 + pct / 100);
+  const days = Object.keys(series)
+    .map(Number)
+    .filter((day) => day >= 1 && day <= buyDay)
+    .sort((a, b) => b - a);
+  for (const day of days) {
+    for (const point of series[String(day)]) {
+      if (point[1] <= buyTick) continue;
+      if (point[0] > threshold) return point;
+    }
+  }
+  return null;
+}
+
+function rangeLine() {
+  const from = $("from").value || "最早";
+  const to = $("to").value || "最晚";
+  const cat = $("category").value;
+  const catLabel = cat === "all" ? "全部政治" : CAT_LABEL[cat] || cat;
+  const vol = Number($("volume").value) || 0;
+  const fee = $("fees").checked ? "含吃单手续费" : "不含手续费";
+  const shared = `结算日 ${from} 至 ${to}，含首尾，按 UTC。${catLabel}，市场累计成交额不低于 ${vol.toLocaleString("zh-CN")} 美元。`;
+  const moneyLine = `每笔 ${$("stake").value} 美元，${fee}。`;
+  if (strategy === "exit" && $("sell-mode").value === "profit") {
+    return `${shared}结算前 ${$("buy-days").value} 天当天（UTC）按拉下来的价格从早到晚看，大约每小时一个。价格大于 ${$("buy-lo").value}、小于 ${$("buy-hi").value} 的最早一个点买入。买入之后继续按时间往后看，卖出价比买入价高出 ${$("profit-pct").value}% 的最早一个点卖出，否则持有到结算。涨幅按价格算，手续费只进盈亏、不进卖出条件。${moneyLine}`;
+  }
+  if (strategy === "exit") {
+    return `${shared}结算前 ${$("buy-days").value} 天当天（UTC）按拉下来的价格从早到晚看，大约每小时一个。价格大于 ${$("buy-lo").value}、小于 ${$("buy-hi").value} 的最早一个点买入。结算前 ${$("sell-days").value} 天当天同样从早到晚看，价格大于 ${$("sell-lo").value}、小于 ${$("sell-hi").value} 的最早一个点卖出，否则持有到结算。${moneyLine}`;
+  }
+  return `${shared}结算前 ${$("days").value} 天当天（UTC）按拉下来的价格从早到晚看，大约每小时一个。价格大于 ${$("lo").value}、小于 ${$("hi").value} 的最早一个点买入。${moneyLine}`;
+}
+
+function render() {
+  if (!DATA) return;
+  const scope = rangeLine();
+  const winDef = strategy === "exit" ? "胜率是净盈亏为正的笔数除以触发笔数。" : "胜率是赢的笔数除以触发笔数。";
+  const lock = strategy === "exit" ? "资金从买入锁到提前卖出；没卖出的锁到结算。" : "资金从买入锁到该市场结算。";
+  const useLine = "占用是当时还没平仓的买入金额加买入手续费。月平均是这段时间里有持仓的每个月，按时间平均同时押着多少钱，再按月份平均。收益率是净盈亏除以月平均占用。";
+  $("stats-scope").textContent = `${scope}这里每一笔信号都做成。${winDef}${useLine}`;
+  $("bankroll-scope").textContent = `${scope}${lock}钱不够是买入时闲钱不够这一笔，价格和成交额那些条件已经筛过。同一时刻有多笔时，先买累计成交额更高的市场。胜率和盈亏只算做成的笔。${useLine}`;
+  $("cats-scope").textContent = `${scope}按市场类别拆开。每一笔都做成。胜率是该类别里赢的笔数除以触发笔数。`;
+  $("months-scope").textContent = `${scope}按结算日所在的 UTC 月份。每一笔都做成。胜率是该月里赢的笔数除以触发笔数。`;
+  const selected = selectTrades();
+  if (selected.error) {
+    $("note").textContent = selected.error;
+    return;
+  }
+  const { trades, covered, day, soldCount } = selected;
+  const wins = trades.filter((t) => t.won).length;
+  const gross = trades.reduce((s, t) => s + t.gross, 0);
+  const fees = trades.reduce((s, t) => s + t.fee, 0);
+  const net = trades.reduce((s, t) => s + t.net, 0);
+  const avg = trades.length ? trades.reduce((s, t) => s + t.price, 0) / trades.length : 0;
+  const peak = peakOpen(trades);
+
+  const soldLine = strategy === "exit" ? `提前卖出 ${soldCount} 笔，其余持有到结算。` : "";
+  $("note").textContent = trades.length
+    ? `结算前 ${day} 天有价格的市场 ${covered.toLocaleString("zh-CN")} 个，触发 ${trades.length.toLocaleString("zh-CN")} 笔。${soldLine}最挤时 ${peak} 笔同时开着。全部做成扣费前 ${money(gross)} 美元，手续费 ${fees.toFixed(0)} 美元。`
+    : `结算前 ${day} 天、当前筛选下没有成交。有价格的市场 ${covered.toLocaleString("zh-CN")} 个。`;
+
+  const use = capitalUse(trades, $("from").value, $("to").value);
+  const cards = [
+    ["触发笔数", trades.length.toLocaleString("zh-CN")],
+    ["胜率", trades.length ? pct(wins / trades.length) : "—"],
+    ["平均买入价", trades.length ? avg.toFixed(3) : "—"],
+    ["全部做成净盈亏", money(net)],
+    ["最大资金占用", use ? dollars(use.peak) : "—"],
+    ["月平均资金占用", use ? dollars(use.monthlyAvg) : "—"],
+    ["收益率", use && use.monthlyAvg ? pct(net / use.monthlyAvg) : "—"],
+  ];
+  $("stats").replaceChildren(
+    ...cards.map(([k, v]) => {
+      const el = document.createElement("div");
+      el.className = "stat";
+      const colored = k.includes("盈亏") || k === "收益率";
+      el.innerHTML = `<span>${k}</span><b class="${colored ? cls(net) : ""}">${v}</b>`;
+      return el;
+    })
+  );
+
+  const bankrolls = parseBankrolls($("bankrolls").value);
+  fillTable(
+    $("bankroll-table"),
+    bankrolls.map((b) => {
+      const s = simulate(trades, b);
+      const book = capitalUse(s.takenRows, $("from").value, $("to").value);
+      const bookYield = book && book.monthlyAvg ? s.profit / book.monthlyAvg : null;
+      return [
+        Math.round(b).toLocaleString("zh-CN"),
+        Math.round(s.final).toLocaleString("zh-CN"),
+        { html: money(s.profit), cls: cls(s.profit) },
+        book ? dollars(book.peak) : "—",
+        book ? dollars(book.monthlyAvg) : "—",
+        { html: bookYield === null ? "—" : pct(bookYield), cls: cls(s.profit) },
+        `${s.taken} / ${s.skipped}`,
+        `${s.wins} / ${s.losses}`,
+        s.taken ? pct(s.wins / s.taken) : "—",
+      ];
+    })
+  );
+
+  const byCat = new Map();
+  const byMonth = new Map();
+  for (const t of trades) {
+    const cat = byCat.get(t.c) || { n: 0, wins: 0, gross: 0, net: 0 };
+    cat.n += 1;
+    cat.wins += t.won ? 1 : 0;
+    cat.gross += t.gross;
+    cat.net += t.net;
+    byCat.set(t.c, cat);
+    const month = monthKey(t.closed);
+    const m = byMonth.get(month) || { n: 0, wins: 0, net: 0 };
+    m.n += 1;
+    m.wins += t.won ? 1 : 0;
+    m.net += t.net;
+    byMonth.set(month, m);
+  }
+  fillTable(
+    $("cats"),
+    [...byCat.entries()]
+      .sort((a, b) => b[1].n - a[1].n)
+      .map(([name, s]) => [
+        CAT_LABEL[name] || name,
+        s.n,
+        pct(s.wins / s.n),
+        { html: money(s.gross), cls: cls(s.gross) },
+        { html: money(s.net), cls: cls(s.net) },
+      ])
+  );
+  fillTable(
+    $("months"),
+    [...byMonth.entries()]
+      .sort((a, b) => a[0] < b[0] ? -1 : 1)
+      .map(([name, s]) => [
+        name,
+        s.n,
+        pct(s.wins / s.n),
+        { html: money(s.net), cls: cls(s.net) },
+      ])
+  );
+
+  const profitOrders = trades.filter((t) => t.net > 0);
+  const lossOrders = trades.filter((t) => t.net < 0);
+  const shown = orderFilter === "win" ? profitOrders : orderFilter === "loss" ? lossOrders : trades;
+  const ordered = shown.slice().sort((a, b) => {
+    if (orderFilter === "win") return b.net - a.net || b.closed - a.closed;
+    if (orderFilter === "loss") return a.net - b.net || b.closed - a.closed;
+    return b.closed - a.closed || a.net - b.net;
+  });
+  $("order-title").textContent = `全部订单（${trades.length} 笔）`;
+  $("order-hint").textContent = `${scope}这里是触发买入的全部订单，每一笔都按每笔金额做成。固定本金表只统计余额够、实际买进的单。`;
+  for (const button of $("order-filter").querySelectorAll("button[data-filter]")) {
+    const key = button.dataset.filter;
+    const count = key === "win" ? profitOrders.length : key === "loss" ? lossOrders.length : trades.length;
+    const label = key === "win" ? "盈利" : key === "loss" ? "亏损" : "全部";
+    button.textContent = `${label} ${count}`;
+    button.classList.toggle("on", key === orderFilter);
+  }
+  exportOrders = ordered;
+  $("order-export").disabled = !ordered.length;
+  renderOrders(ordered);
+}
+
+function renderOrders(orders) {
+  const pages = Math.max(1, Math.ceil(orders.length / ORDER_PAGE_SIZE));
+  if (orderPage > pages) orderPage = pages;
+  if (orderPage < 1) orderPage = 1;
+  const start = (orderPage - 1) * ORDER_PAGE_SIZE;
+  fillTable(
+    $("orders"),
+    orders.slice(start, start + ORDER_PAGE_SIZE).map((t) => [
+      dayKey(t.closed),
+      t.u ? { href: t.u, text: t.q } : t.q,
+      t.outcome,
+      timeKey(t.entry),
+      t.price.toFixed(3),
+      t.exitLabel,
+      { html: money(t.net), cls: cls(t.net) },
+      Math.round(t.v).toLocaleString("zh-CN"),
+    ])
+  );
+  $("order-page").textContent = orders.length
+    ? `第 ${orderPage} / ${pages} 页，每页 ${ORDER_PAGE_SIZE} 笔`
+    : "第 0 / 0 页";
+  $("order-prev").disabled = orderPage <= 1;
+  $("order-next").disabled = orderPage >= pages || orders.length === 0;
+  $("order-prev").onclick = () => {
+    orderPage -= 1;
+    render();
+  };
+  $("order-next").onclick = () => {
+    orderPage += 1;
+    render();
+  };
+}
+
+function setupDays() {
+  const counts = new Map();
+  for (const market of DATA.markets) {
+    const days = new Set();
+    for (const leg of market.o) {
+      for (const day of Object.keys(leg[2])) days.add(day);
+    }
+    for (const day of days) counts.set(day, (counts.get(day) || 0) + 1);
+  }
+  const useful = [...counts.entries()]
+    .filter(([, n]) => n >= 200)
+    .sort((a, b) => Number(a[0]) - Number(b[0]));
+  const options = () => useful.map(([day, n]) => {
+    const opt = document.createElement("option");
+    opt.value = day;
+    opt.textContent = `${day} 天（${n.toLocaleString("zh-CN")} 个市场有价格）`;
+    return opt;
+  });
+  const fillDay = (id, preferred) => {
+    const select = $(id);
+    const current = select.value;
+    select.replaceChildren(...options());
+    const values = [...select.options].map((opt) => opt.value);
+    if (values.includes(current)) select.value = current;
+    else if (values.includes(preferred)) select.value = preferred;
+  };
+  fillDay("days", "5");
+  fillDay("buy-days", "10");
+  fillDay("sell-days", "5");
+
+  let minT = Infinity;
+  let maxT = 0;
+  for (const market of DATA.markets) {
+    if (market.t < minT) minT = market.t;
+    if (market.t > maxT) maxT = market.t;
+  }
+  if (!DATA.markets.length || !maxT) {
+    $("coverage").textContent = "还没有价格。在下方填写结算日期后点开始补拉，数据会留在这台浏览器里。";
+    return;
+  }
+  $("from").value = dayKey(minT);
+  $("to").value = dayKey(maxT);
+  const catCounts = {};
+  for (const market of DATA.markets) catCounts[market.c] = (catCounts[market.c] || 0) + 1;
+  const politics = [...POLITICS].reduce((sum, name) => sum + (catCounts[name] || 0), 0);
+  const pieces = [`政治 ${politics.toLocaleString("zh-CN")}`];
+  for (const name of ["art", "weather", "pop_culture"]) {
+    if (catCounts[name]) pieces.push(`${CAT_LABEL[name]} ${catCounts[name].toLocaleString("zh-CN")}`);
+  }
+  $("coverage").textContent = `价格来自已经下载的历史成交，覆盖 ${dayKey(minT)} 到 ${dayKey(maxT)}。当前已载入 ${pieces.join("、")}。艺术在选中该类别时载入。提前天数只列出缓存里真有价格的档。`;
+}
+
+async function ensureExtra(cat) {
+  const url = EXTRA_URL[cat];
+  if (!url || extraLoaded.has(cat)) return;
+  if (extraLoading) await extraLoading;
+  if (extraLoaded.has(cat)) return;
+  const run = (async () => {
+    $("coverage").textContent = `正在载入${CAT_LABEL[cat]}行情…`;
+    const resp = await fetch(`${url}?ts=${Date.now()}`);
+    if (!resp.ok) throw new Error(`载入${CAT_LABEL[cat]}失败`);
+    const extra = await resp.json();
+    const from = $("from").value;
+    const to = $("to").value;
+    const day = $("days").value;
+    const buyDay = $("buy-days").value;
+    const sellDay = $("sell-days").value;
+    DATA.markets.push(...(extra.markets || []));
+    extraLoaded.add(cat);
+    setupDays();
+    $("from").value = from;
+    $("to").value = to;
+    for (const [id, value] of [["days", day], ["buy-days", buyDay], ["sell-days", sellDay]]) {
+      if ([...$(id).options].some((opt) => opt.value === value)) $(id).value = value;
+    }
+  })();
+  extraLoading = run;
+  try {
+    await run;
+  } finally {
+    extraLoading = null;
+  }
+}
+
+async function reloadData() {
+  const from = $("from").value;
+  const to = $("to").value;
+  const day = $("days").value;
+  const buyDay = $("buy-days").value;
+  const sellDay = $("sell-days").value;
+  const resp = await fetch("quotes.json?ts=" + Date.now());
+  DATA = await resp.json();
+  const loaded = [...extraLoaded];
+  extraLoaded.clear();
+  setupDays();
+  $("from").value = from || $("from").value;
+  $("to").value = to || $("to").value;
+  for (const [id, value] of [["days", day], ["buy-days", buyDay], ["sell-days", sellDay]]) {
+    if ([...$(id).options].some((opt) => opt.value === value)) $(id).value = value;
+  }
+  for (const cat of loaded) await ensureExtra(cat);
+  orderPage = 1;
+  render();
+}
+
+async function startPull() {
+  const button = $("pull-go");
+  const status = $("fetch-status");
+  const from = $("pull-from").value;
+  const to = $("pull-to").value;
+  if (!from || !to || from > to) {
+    status.textContent = "开始日不能晚于结束日。";
+    return;
+  }
+  button.disabled = true;
+  try {
+    const quotes = await PMPull.pullRange({
+      from,
+      to,
+      days: Math.round(Number($("pull-days").value) || 5),
+      category: $("pull-category").value,
+      minVolume: Number($("pull-volume").value) || 0,
+      existing: DATA.markets,
+    }, (message) => {
+      status.textContent = message;
+    });
+    DATA.markets = PMPull.mergeQuotes(DATA.markets, quotes);
+    const keepFrom = $("from").value;
+    const keepTo = $("to").value;
+    const day = $("days").value;
+    const buyDay = $("buy-days").value;
+    const sellDay = $("sell-days").value;
+    setupDays();
+    $("from").value = keepFrom || $("from").value;
+    $("to").value = keepTo || $("to").value;
+    for (const [id, value] of [["days", day], ["buy-days", buyDay], ["sell-days", sellDay]]) {
+      if ([...$(id).options].some((opt) => opt.value === value)) $(id).value = value;
+    }
+    orderPage = 1;
+    render();
+    markQuick();
+    status.textContent = quotes.length
+      ? `完成，写入 ${quotes.length.toLocaleString("zh-CN")} 个市场。已有价格的已跳过。`
+      : "完成，没有新的价格。";
+  } catch (err) {
+    status.textContent = `补拉失败：${err.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function latestDay() {
+  let maxT = 0;
+  for (const market of DATA.markets) if (market.t > maxT) maxT = market.t;
+  return maxT ? dayKey(maxT) : "";
+}
+
+function shiftMonths(iso, months) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const anchor = new Date(Date.UTC(y, m - 1 - months, 1));
+  const last = new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth() + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), Math.min(d, last))).toISOString().slice(0, 10);
+}
+
+function markQuick() {
+  const end = latestDay();
+  const from = $("from").value;
+  const to = $("to").value;
+  for (const button of $("quick-dates").querySelectorAll("button")) {
+    const months = Number(button.dataset.months);
+    button.classList.toggle("on", Boolean(end) && to === end && from === shiftMonths(end, months));
+  }
+}
+
+function syncStrategy() {
+  const profit = strategy === "exit" && $("sell-mode").value === "profit";
+  document.body.classList.toggle("strategy-exit", strategy === "exit");
+  document.body.classList.toggle("exit-profit", profit);
+  $("page-title").textContent = strategy !== "exit"
+    ? "结算前买入，持有到结算"
+    : profit
+      ? "结算前买入，盈利超过就卖出"
+      : "结算前买入，条件满足再卖出";
+}
+
+async function main() {
+  const resp = await fetch("quotes.json");
+  DATA = resp.ok ? await resp.json() : { markets: [] };
+  if (!DATA.markets) DATA.markets = [];
+  const stored = await PMPull.loadStored();
+  if (stored.length) DATA.markets = PMPull.mergeQuotes(DATA.markets, stored);
+  setupDays();
+  for (const id of ["from", "to", "days", "lo", "hi", "buy-days", "buy-lo", "buy-hi", "sell-mode", "sell-days", "sell-lo", "sell-hi", "profit-pct", "stake", "volume", "bankrolls", "fees"]) {
+    $(id).addEventListener("input", () => {
+      if (id === "from" || id === "to") markQuick();
+      orderPage = 1;
+      render();
+    });
+    $(id).addEventListener("change", () => {
+      if (id === "from" || id === "to") markQuick();
+      orderPage = 1;
+      render();
+    });
+  }
+  $("category").addEventListener("change", () => {
+    orderPage = 1;
+    ensureExtra($("category").value).then(() => render()).catch((err) => {
+      $("coverage").textContent = `数据没有载入：${err.message}`;
+    });
+  });
+  for (const button of $("quick-dates").querySelectorAll("button")) {
+    button.addEventListener("click", () => {
+      const end = latestDay();
+      if (!end) return;
+      $("to").value = end;
+      $("from").value = shiftMonths(end, Number(button.dataset.months));
+      markQuick();
+      orderPage = 1;
+      render();
+    });
+  }
+  $("pull-go").addEventListener("click", startPull);
+  for (const button of $("strategy-tabs").querySelectorAll("button")) {
+    button.addEventListener("click", () => {
+      strategy = button.dataset.strategy;
+      for (const tab of $("strategy-tabs").querySelectorAll("button")) {
+        tab.classList.toggle("on", tab === button);
+      }
+      syncStrategy();
+      orderPage = 1;
+      render();
+    });
+  }
+  $("sell-mode").addEventListener("change", () => {
+    syncStrategy();
+    orderPage = 1;
+    render();
+  });
+  for (const button of $("order-filter").querySelectorAll("button[data-filter]")) {
+    button.addEventListener("click", () => {
+      orderFilter = button.dataset.filter;
+      orderPage = 1;
+      render();
+    });
+  }
+  $("order-export").addEventListener("click", () => downloadOrders(exportOrders));
+  render();
+  markQuick();
+}
+
+main().catch((err) => {
+  $("coverage").textContent = `数据没有载入：${err.message}`;
+});

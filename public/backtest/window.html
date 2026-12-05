@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>结束前窗口 · Polymarket 回测</title>
+<link rel="stylesheet" href="app.css?v=18">
+</head>
+<body>
+<header class="topbar">
+  <span class="brand">Polymarket</span>
+  <nav aria-label="页面">
+    <a href="/" target="_blank" rel="noopener">地址查看</a>
+    <a href="/backtest/" aria-current="page">策略回测</a>
+  </nav>
+</header>
+<nav class="pages" aria-label="回测页面">
+  <a href="./">单日买入</a>
+  <a href="window.html" class="on" aria-current="page">结束前窗口</a>
+</nav>
+<header class="top">
+  <div>
+    <p class="kicker">Polymarket · 回测</p>
+    <h1 id="page-title">结束前窗口里买入，持有到结算</h1>
+  </div>
+  <p class="lede" id="coverage">正在读取已下载的价格…</p>
+</header>
+
+<nav class="tabs" id="exit-tabs">
+  <button type="button" data-exit="hold" class="on">持有到结算</button>
+  <button type="button" data-exit="exit">提前卖出</button>
+</nav>
+
+<section class="panel controls">
+  <label>结算从
+    <input id="from" type="date">
+  </label>
+  <label>到
+    <input id="to" type="date">
+  </label>
+  <div class="quick-dates" id="quick-dates">
+    <button type="button" data-months="3">过去3个月</button>
+    <button type="button" data-months="6">过去6个月</button>
+    <button type="button" data-months="9">过去9个月</button>
+    <button type="button" data-months="12">过去12个月</button>
+  </div>
+  <label>结束前从（天，含）
+    <input id="day-from" type="number" min="1" max="14" step="1" value="10">
+  </label>
+  <label>到（天，含）
+    <input id="day-to" type="number" min="1" max="14" step="1" value="1">
+  </label>
+  <label>价格大于
+    <input id="threshold" type="number" min="0" max="0.99" step="0.01" value="0.9">
+  </label>
+  <label class="rule-exit">卖出方式
+    <select id="sell-mode">
+      <option value="profit">盈利超过</option>
+      <option value="band">价格区间</option>
+    </select>
+  </label>
+  <label class="rule-exit rule-profit">盈利超过（%）
+    <input id="profit-pct" type="number" min="0" step="0.1" value="5">
+  </label>
+  <label class="rule-exit rule-band">卖出，结算前
+    <input id="sell-days" type="number" min="1" max="14" step="1" value="5">
+  </label>
+  <label class="rule-exit rule-band">卖出价大于
+    <input id="sell-lo" type="number" min="0" max="1" step="0.01" value="0.95">
+  </label>
+  <label class="rule-exit rule-band">卖出价小于
+    <input id="sell-hi" type="number" min="0" max="1" step="0.01" value="1">
+  </label>
+  <label>每笔金额
+    <input id="stake" type="number" min="1" step="1" value="100">
+  </label>
+  <label>市场累计成交额不低于
+    <input id="volume" type="number" min="0" step="1000" value="0">
+  </label>
+  <label>类别
+    <select id="category">
+      <option value="all">全部政治</option>
+      <option value="elections">选举</option>
+      <option value="tweets_mentions">推文 / 提及</option>
+      <option value="geopolitics">地缘</option>
+      <option value="other">其他政治</option>
+      <option value="recurring">重复性日程</option>
+    </select>
+  </label>
+  <label>起始资金，用逗号分开
+    <input id="bankrolls" type="text" value="1000, 2000, 3000">
+  </label>
+  <label class="check">
+    <input id="fees" type="checkbox" checked>
+    扣吃单手续费
+  </label>
+</section>
+
+<p class="note" id="note"></p>
+
+<h2 class="section-title">全部做成</h2>
+<p class="scope" id="stats-scope"></p>
+<section class="stats wide" id="stats"></section>
+
+<section class="panel">
+  <h2>固定本金</h2>
+  <p class="scope" id="bankroll-scope"></p>
+  <div class="table-wrap">
+    <table id="bankroll-table">
+      <thead>
+        <tr>
+          <th>起始资金</th><th>期末</th><th>盈利</th><th>最大资金占用</th><th>月平均资金占用</th><th>收益率</th><th>做成 / 钱不够</th><th>胜 / 负</th><th>胜率</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="split">
+  <div class="panel">
+    <h2>按类别</h2>
+    <p class="scope" id="cats-scope"></p>
+    <div class="table-wrap">
+      <table id="cats">
+        <thead>
+          <tr><th>类别</th><th>市场</th><th>胜率</th><th>扣费前</th><th>扣费后</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>按结算月</h2>
+    <p class="scope" id="months-scope"></p>
+    <div class="table-wrap">
+      <table id="months">
+        <thead>
+          <tr><th>月份</th><th>市场</th><th>胜率</th><th>当月净盈亏</th><th>累计净盈亏</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <h2 id="order-title">全部订单</h2>
+  <p class="scope" id="order-hint"></p>
+  <div class="seg" id="order-filter">
+    <button type="button" data-filter="all" class="on">全部</button>
+    <button type="button" data-filter="win">盈利</button>
+    <button type="button" data-filter="loss">亏损</button>
+    <button type="button" id="order-export">导出</button>
+  </div>
+  <div class="table-wrap">
+    <table id="orders">
+      <thead>
+        <tr><th>结算</th><th>市场</th><th>答案</th><th>结束前</th><th>买入时间</th><th>买入价</th><th>出场</th><th>净盈亏</th><th>市场成交额</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="pager">
+    <button id="order-prev" type="button">上一页</button>
+    <span id="order-page">第 1 / 1 页</span>
+    <button id="order-next" type="button">下一页</button>
+  </div>
+</section>
+
+<script src="pull.js?v=1"></script>
+<script src="window.js?v=10"></script>
+</body>
+</html>
