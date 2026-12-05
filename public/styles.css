@@ -37,6 +37,7 @@ main {
   z-index: 20;
   display: flex;
   align-items: stretch;
+  justify-content: center;
   height: 56px;
   padding: 0 24px;
   background: #fffdf9;
@@ -45,9 +46,11 @@ main {
 }
 
 .topbar .brand {
+  position: absolute;
+  left: 24px;
   display: inline-flex;
   align-items: center;
-  margin-right: 28px;
+  height: 100%;
   color: #1c1915;
   font-size: 15px;
   font-weight: 650;
