@@ -505,11 +505,42 @@ test("closed markets score profit, win rate, and daily risk ratios", () => {
   assert.equal(perf.topVolume[3].title, "Open");
   assert.ok(Math.abs(perf.topVolume[3].notional - 2.5) < 1e-9);
   assert.equal(perf.topVolume[3].pnl, null);
-  assert.equal(report.categories.find((item) => item.name === "体育").wins, 2);
+  const sportsCategory = report.categories.find((item) => item.name === "体育");
+  assert.equal(sportsCategory.wins, 2);
+  assert.ok(Math.abs(sportsCategory.profit - 8.2) < 1e-9);
+  assert.ok(Math.abs(sportsCategory.profitShare - 8.2 / 5.2) < 1e-9);
+  const politicsCategory = report.categories.find((item) => item.name === "政治");
+  assert.ok(Math.abs(politicsCategory.profit - -3) < 1e-9);
+  assert.ok(Math.abs(politicsCategory.profitShare - -3 / 5.2) < 1e-9);
+  assert.equal(report.categories.find((item) => item.name === "加密").profit, 0);
   assert.equal(report.categories.find((item) => item.name === "体育").decided, 2);
   assert.equal(report.categories.find((item) => item.name === "政治").wins, 0);
   assert.equal(report.categories.find((item) => item.name === "政治").decided, 1);
   assert.equal(report.categories.find((item) => item.name === "加密").decided, 0);
+  const sportsPnl = report.categories.find((item) => item.name === "体育").pnlByMarket;
+  assert.ok(Math.abs(sportsPnl.get("win").pnl - 5.2) < 1e-9);
+  assert.equal(sportsPnl.get("win").open, false);
+  assert.ok(Math.abs(sportsPnl.get("win").buyCost - 4) < 1e-9);
+  assert.ok(Math.abs(sportsPnl.get("win").returnRate - 1.3) < 1e-9);
+  assert.ok(Math.abs(sportsPnl.get("win").annualized - (2.3 ** 365 - 1)) / (2.3 ** 365) < 1e-9);
+  assert.equal(sportsPnl.get("win").holdSeconds, 10);
+  assert.equal(sportsPnl.get("flip").holdSeconds, 1);
+  assert.ok(Math.abs(sportsPnl.get("flip").pnl - 3) < 1e-9);
+  assert.equal(sportsPnl.get("flip").open, false);
+  assert.ok(Math.abs(sportsPnl.get("flip").buyCost - 4) < 1e-9);
+  assert.ok(Math.abs(sportsPnl.get("flip").returnRate - 0.75) < 1e-9);
+  assert.ok(Math.abs(sportsPnl.get("flip").annualized - (1.75 ** 365 - 1)) < 1e-4);
+  const lossPnl = report.categories.find((item) => item.name === "政治").pnlByMarket.get("loss");
+  assert.ok(Math.abs(lossPnl.pnl - -3) < 1e-9);
+  assert.ok(Math.abs(lossPnl.buyCost - 3) < 1e-9);
+  assert.ok(Math.abs(lossPnl.returnRate - -1) < 1e-9);
+  assert.equal(lossPnl.annualized, null);
+  const openPnl = report.categories.find((item) => item.name === "加密").pnlByMarket.get("open");
+  assert.equal(openPnl.pnl, null);
+  assert.equal(openPnl.open, true);
+  assert.ok(Math.abs(openPnl.buyCost - 2.5) < 1e-9);
+  assert.equal(openPnl.returnRate, null);
+  assert.equal(openPnl.annualized, null);
 
   const mean = 2.6;
   const deviation = Math.sqrt(62.72);
@@ -544,6 +575,34 @@ test("a sell without a prior buy is not counted as profit", () => {
   assert.ok(Math.abs(report.performance.topVolume[0].notional - 4.5) < 1e-9);
   assert.equal(report.performance.topVolume[0].avgBuyCost, null);
   assert.equal(report.performance.topVolume[0].pnl, null);
+});
+
+test("an unsettled position marks unsold shares at the current token price", () => {
+  const report = computeReport([
+    { conditionId: "a", tokenId: "yes-token", outcome: "Yes", side: "BUY", size: 10, price: 0.4, timestamp: 100, title: "Open mark" },
+    { conditionId: "a", tokenId: "yes-token", outcome: "Yes", side: "SELL", size: 4, price: 0.9, timestamp: 200, title: "Open mark" },
+  ], new Map([["a", {
+    domain: "体育",
+    settled: false,
+    settledAt: null,
+    result: "",
+    prices: { Yes: 0.2 },
+    tokenPrices: { "yes-token": 0.5 },
+  }]]));
+  assert.equal(report.performance.decided, 0);
+  assert.equal(report.performance.open, 1);
+  assert.equal(report.performance.pnl, 0);
+  const sportsCategory = report.categories.find((item) => item.name === "体育");
+  assert.ok(Math.abs(sportsCategory.profit - 2.6) < 1e-9);
+  assert.ok(Math.abs(sportsCategory.profitShare - 1) < 1e-9);
+  const entry = sportsCategory.pnlByMarket.get("a");
+  assert.equal(entry.open, true);
+  assert.ok(Math.abs(entry.pnl - 2.6) < 1e-9);
+  assert.ok(Math.abs(entry.buyCost - 4) < 1e-9);
+  assert.ok(Math.abs(entry.returnRate - 0.65) < 1e-9);
+  const seconds = Math.max(Math.floor(Date.now() / 1000) - 100, 86400);
+  const annualized = 1.65 ** ((365 * 86400) / seconds) - 1;
+  assert.ok(Math.abs(entry.annualized - annualized) < 1e-6);
 });
 
 test("an open position is excluded even when the sold part is profitable", () => {

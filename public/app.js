@@ -163,6 +163,53 @@ function formatAvgCost(value) {
   return `$${avgCostDigits.format(value)}`;
 }
 
+function formatMarketPnl(entry) {
+  if (entry?.pnl != null && Number.isFinite(entry.pnl)) return signedMoney(entry.pnl);
+  return "—";
+}
+
+function marketInfoFor(conditionId) {
+  const info = currentData?.marketInfo;
+  if (!info) return null;
+  if (typeof info.get === "function") return info.get(conditionId) || null;
+  return info[conditionId] || null;
+}
+
+function formatSettledAt(conditionId) {
+  const info = marketInfoFor(conditionId);
+  const settledAt = Number(info?.settledAt);
+  if (!info?.settled || !(settledAt > 0)) return "—";
+  return dayClock.format(settledAt * 1000);
+}
+
+function formatBuyAmount(value) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  return money.format(value);
+}
+
+function formatReturn(value) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  if (Math.abs(value) < 0.0005) return percent.format(0);
+  const text = percent.format(Math.abs(value));
+  return value > 0 ? `+${text}` : `−${text}`;
+}
+
+function formatAnnualized(value) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  if (value > 100) return ">10000%";
+  return formatReturn(value);
+}
+
+function formatHoldSpan(seconds) {
+  if (seconds == null || !Number.isFinite(seconds)) return "—";
+  return formatHoldDays(seconds / 86400);
+}
+
+function marketPnlClass(entry) {
+  if (entry?.pnl == null || !Number.isFinite(entry.pnl)) return "";
+  return pnlClass(entry.pnl);
+}
+
 function renderTradeRow(trade, hideMarket = false) {
   const href = marketHref(trade);
   const title = escapeHtml(trade.title || "未命名市场");
@@ -250,6 +297,20 @@ function renderTimeView(category, page) {
   return `${tradeTable(slice)}<div class="pager">${renderPager("data-time-page", safe, pages, category.trades.length, "笔")}</div>`;
 }
 
+function weightedFillPrice(trades, side) {
+  let shares = 0;
+  let notional = 0;
+  for (const trade of trades) {
+    if (String(trade.side || "").toUpperCase() !== side) continue;
+    const size = Number(trade.size);
+    const px = Number(trade.price);
+    if (!(size > 0) || !Number.isFinite(px)) continue;
+    shares += size;
+    notional += px * size;
+  }
+  return shares > 0 ? notional / shares : null;
+}
+
 function renderMarketList(category, page, openId, tradePage) {
   const markets = marketsOf(category);
   const { pages, safe, slice } = pageSlice(markets, page);
@@ -259,11 +320,24 @@ function renderMarketList(category, page, openId, tradePage) {
     const name = href ? `<a href="${href}" target="_blank" rel="noreferrer">${title}</a>` : title;
     const open = Boolean(openId) && openId === market.conditionId;
     const id = escapeHtml(market.conditionId);
+    const buyCount = market.trades.filter((trade) => String(trade.side || "").toUpperCase() !== "SELL").length;
+    const sellCount = market.trades.length - buyCount;
+    const stats = category.pnlByMarket?.get(market.conditionId);
     const summary = `
       <tr>
         <td class="market">${name}</td>
         <td class="figure">${market.trades.length.toLocaleString("zh-CN")}</td>
+        <td class="figure">${buyCount.toLocaleString("zh-CN")}</td>
+        <td class="figure">${sellCount.toLocaleString("zh-CN")}</td>
+        <td class="figure">${formatAvgCost(weightedFillPrice(market.trades, "BUY"))}</td>
+        <td class="figure">${formatAvgCost(weightedFillPrice(market.trades, "SELL"))}</td>
         <td>${escapeHtml(market.result || "")}</td>
+        <td class="time">${formatSettledAt(market.conditionId)}</td>
+        <td class="figure ${marketPnlClass(stats)}">${formatMarketPnl(stats)}</td>
+        <td class="figure">${formatBuyAmount(stats?.buyCost)}</td>
+        <td class="figure ${marketPnlClass({ pnl: stats?.returnRate })}">${formatReturn(stats?.returnRate)}</td>
+        <td class="figure ${marketPnlClass({ pnl: stats?.annualized })}">${formatAnnualized(stats?.annualized)}</td>
+        <td class="figure">${formatHoldSpan(stats?.holdSeconds)}</td>
         <td class="action"><button type="button" data-open-market="${id}" aria-expanded="${open ? "true" : "false"}">${open ? "收起" : "查看成交"}</button></td>
       </tr>
     `;
@@ -272,7 +346,7 @@ function renderMarketList(category, page, openId, tradePage) {
     return `
       ${summary}
       <tr class="market-trades">
-        <td colspan="4">
+        <td colspan="14">
           ${tradeTable(trades)}
           <div class="pager">${renderPager("data-trade-page", tradeSafe, tradePages, market.trades.length, "笔")}</div>
         </td>
@@ -285,8 +359,18 @@ function renderMarketList(category, page, openId, tradePage) {
         <thead>
           <tr>
             <th>市场</th>
-            <th class="figure">成交笔数</th>
-            <th>市场结果</th>
+            <th class="figure">成交<br>笔数</th>
+            <th class="figure">买入<br>次数</th>
+            <th class="figure">卖出<br>次数</th>
+            <th class="figure">加权<br>买入成本</th>
+            <th class="figure">加权<br>卖出成本</th>
+            <th>市场<br>结果</th>
+            <th>结算日</th>
+            <th class="figure">盈亏</th>
+            <th class="figure">累计<br>买入金额</th>
+            <th class="figure">收益率</th>
+            <th class="figure">年化<br>收益率</th>
+            <th class="figure">持仓<br>时间</th>
             <th></th>
           </tr>
         </thead>
@@ -665,6 +749,14 @@ function renderPerformance(data, stats, domain) {
 function formatWinRate(item) {
   if (!item.decided) return "未结束";
   return `${item.wins.toLocaleString("zh-CN")}/${item.decided.toLocaleString("zh-CN")}（${percent.format(item.winRate)}）`;
+}
+
+function formatDomainProfit(item) {
+  const profit = Number.isFinite(item.profit) ? item.profit : 0;
+  const amount = Math.abs(profit) < 0.005 ? money.format(0) : (profit > 0 ? money.format(profit) : signedMoney(profit));
+  const share = Number.isFinite(item.profitShare) ? item.profitShare : 0;
+  const shareText = share < -0.0005 ? `−${percent.format(Math.abs(share))}` : percent.format(share);
+  return `${amount}（${shareText}）`;
 }
 
 function formatBucketWin(row) {
@@ -1085,6 +1177,7 @@ function renderDomain(item, index, domains) {
         <span class="bar-count">${item.count.toLocaleString("zh-CN")}</span>
         <span class="bar-share">${percent.format(item.share)}</span>
         <span class="bar-win">${formatWinRate(item)}</span>
+        <span class="bar-profit">${formatDomainProfit(item)}</span>
       </button>
       <details class="fold" data-domain-panel="${escapeHtml(item.name)}" data-mode="time" data-time-index="0" data-market-index="0" data-open-id="" data-trade-index="0">
         <summary>明细 · ${item.trades.length.toLocaleString("zh-CN")} 笔</summary>
@@ -1171,7 +1264,7 @@ function render(data, full, view, domain, scroll) {
     <section class="panel" id="categories">
       <header>
         <h3>市场领域</h3>
-        <p>一个市场只计一次。占比是该领域的市场数占全部市场。胜率是盈利市场 / 已结束市场，括号里是这个比例；卖出或持有到结算后赚钱才算盈利。总胜率 ${overallRate}。上面的标签可以多选，决定这一栏以下的统计范围，这一栏本身始终按全部领域计算。点某一行同样可以加入或移出。明细默认收起，每页 ${PAGE_SIZE} 条。</p>
+        <p>一个市场只计一次。占比是该领域的市场数占全部市场。胜率是盈利市场 / 已结束市场，括号里是这个比例；卖出或持有到结算后赚钱才算盈利。总胜率 ${overallRate}。利润是该领域每个市场的盈亏相加，和明细里的盈亏同一口径，未结算的剩余份额按当前筹码价格计入；括号里是占全部领域利润合计的比例。读不到价格的市场不计入。上面的标签可以多选，决定这一栏以下的统计范围，这一栏本身始终按全部领域计算。点某一行同样可以加入或移出。明细默认收起，每页 ${PAGE_SIZE} 条。</p>
       </header>
       <p class="scope-line">${scoped
         ? `当前只看${escapeHtml(scopeName)}。页头和下面的统计都只含所选领域，占比的分母也是所选领域自己的合计。注册日期仍是整个账户。`
@@ -1182,6 +1275,7 @@ function render(data, full, view, domain, scroll) {
         <span>市场数</span>
         <span>占比</span>
         <span>胜率</span>
+        <span>利润</span>
       </div>
       <div class="domains">
         ${full.categories.map((item, index) => renderDomain(item, index, domain)).join("") || `<p class="empty">没有可归类的市场。</p>`}
@@ -1265,7 +1359,7 @@ function render(data, full, view, domain, scroll) {
         <li>跟单滑点按每一笔成交单独估算。跟单比对方晚 ${COPY_DELAY_SECONDS} 秒，金额等于对方这笔的价格 × 份额：买入是花这么多美元，卖出是卖到收回这么多美元。用来成交的是该结果代币在这之后 ${COPY_WINDOW_SECONDS} 秒内、吃单方向相同的市场成交，按时间凑满金额。同一代币上按对方成交时间先后占用这些成交，先到的先用。时间只到秒，正好晚 ${COPY_DELAY_SECONDS} 秒的成交不算，再晚的才算。滑点 = 你的均价 − 对方价格；卖出时反过来。滑点百分比 = 滑点 ÷ 对方价格。正数表示你更差。中位数、75 分位、90 分位按跟满的笔数插值。金额加权用对方这笔的成交额当权重。折合金额 = 滑点 × 你成交到的份额，只加总全部跟满的成交。窗口内金额不够，或一笔都没吃到，都算没跟满，不进入滑点。某个市场的成交流在限定页数内没有读到这笔之后的窗口，算未读到。挂单成交和吃单成交用同一套算法。领域、时间和金额筛选会把没选中的成交从这次估算里拿掉；金额筛选本身不含卖出。</li>
         <li>市场按 condition 计算。一场比赛拆成胜、平、负时，会计成三个市场。</li>
         <li>领域只取 Gamma 事件上的标签，并且只分成五类。政治包含政治、国际、地缘政治、选举；加密、天气、体育各自单独一类。其余都归入其他。不使用市场自己的标签。</li>
-        <li>市场领域上面的标签，或领域栏里的一行，都可以多选。页头的成交、市场、时间范围，以及下面的买入、持仓、盈亏、价格分布、金额分布和前十名，都只重算所选领域。盈利占比和成交占比的分母换成所选领域自己的合计。再点一次移出该领域，点「全部」回到全部领域。注册日期不随领域变化。领域栏本身始终按全部领域计算。</li>
+        <li>市场领域上面的标签，或领域栏里的一行，都可以多选。页头的成交、市场、时间范围，以及下面的买入、持仓、盈亏、价格分布、金额分布和前十名，都只重算所选领域。盈利占比和成交占比的分母换成所选领域自己的合计。再点一次移出该领域，点「全部」回到全部领域。注册日期不随领域变化。领域栏本身始终按全部领域计算。领域栏的利润是该领域每个市场的盈亏相加，和按市场明细里的盈亏同一口径，未结算的剩余份额按当前筹码价格计入。括号里是占全部领域利润合计的比例。读不到价格的市场不计入。账户累计盈亏、胜率和夏普仍只统计已经结束的市场。</li>
         <li>买入价格分布只统计买入。价格每 0.20 一档：小于 0.20，然后 0.20–0.40、0.40–0.60，以此类推。正好等于分界价格时归入下一档，1.00 仍算在 0.80–1.00。金额是价格 × 份额，占比的分母是当前范围内全部买入金额。均价是该档买入成交额 ÷ 买入份额。胜率按市场算：这一档里有过买入的市场里，已结束且赚钱的占比。未结束不进分母。同一市场的买入落在多档时，每一档都计入。期望 = (1 − 均价) × 胜率 − 均价 × (1 − 胜率)。价格档可以多选。选中两档及以上后，金额和笔数相加，均价仍按份额加权，占比的分母仍是全部买入金额。胜率把这些档里出现过的市场并成一份，同一个市场只算一次。金额分档不并入这个结果。每个价格带再按其中最大的一笔买入分成五档，每 20% 一档。金额范围是该档的美元区间，均额是其中买入金额合计 ÷ 笔数，笔数占比的分母是这个价格带的买入笔数。正好等于 20%、40%、60%、80% 时归入下一档，最大的一笔留在 80–100%。胜率仍按市场算，同一市场的不同买入可以落在多个金额区间。金额分档的期望用这一档自己的均价和胜率。</li>
         <li>单笔跟单门槛只统计买入，金额是这一笔的价格 × 份额。中位数、75 分位、90 分位按笔数插值。大于 90 分位的笔数，是严格大于这个金额的买入。90 分位达到中位数的 2 倍，记为单笔大小能区分大单。页头时间选「全部」时，这一栏用最近 90 天；选了 30、60、90、180 天就用那个范围。领域筛选生效。页头的单笔金额筛选不参与，避免门槛被自己的筛选抬高。已加载的成交如果盖不满这段时间，就只统计已有的部分，并在这一栏写明。买入不到 20 笔时，90 分位不稳定。</li>
         <li>跟单资金占用按设定的比例缩放每一笔买入。10 表示跟对方金额的 10%。小于设定金额的买入不跟，等于设定金额的要跟；留空表示每笔都跟。占用是已经跟到、还没卖出、也还没结算的成本。卖出按同一结果代币先进先出，释放被卖掉份额的成本，不按卖出价格计算。市场结算时，该市场剩余仓位的成本一并释放；没有结算时间的，用该市场最后一笔成交的时间。最高占用是这段过程里占用资金的峰值。50、75、90 分位按占用持续的时间加权：一段水平维持越久，权重越大。计时从第一笔跟到的买入到现在，中间空仓也计入，第一笔之前的日子不计入。页头选了时间范围就只看那段，选「全部」则用已加载的全部成交。领域筛选生效。页头的单笔金额筛选不参与。</li>
@@ -1276,7 +1370,7 @@ function render(data, full, view, domain, scroll) {
         <li>持有至结算要求：该市场已结算，窗口内有买入，且从第一笔买入到结算时刻没有出现任何卖出。卖掉一部分也算卖出。</li>
         <li>结算状态来自 Polymarket 市场资料。成交记录本身不包含结算时间。</li>
         <li>查过的地址保存在这个浏览器里。再次查询直接读缓存；要更新成交，点「重新获取」。</li>
-        <li>买入代币是这笔成交买卖的结果代币。市场结果是结算后的获胜结果，未结算留空。</li>
+        <li>买入代币是这笔成交买卖的结果代币。市场结果是结算后的获胜结果，未结算留空。按市场查看时，买入次数和卖出次数分开统计。加权买入成本是该市场买入成交额 ÷ 买入份额，加权卖出成本是卖出成交额 ÷ 卖出份额，没有该方向的成交时显示「—」。这一行的盈亏按当前持仓计算：卖掉的份额按成交价，同一结果代币先进先出；已结算的剩余份额按获胜 $1、失败 $0；未结算的剩余份额按该筹码的当前价格计算。读不到当前价格，或窗口开始前已经持有、这里看不到买入成本的，显示「—」。市场结算时间只显示北京时间的日期，未结算显示「—」。累计买入金额是该市场每一笔买入的价格 × 份额之和，卖出不扣减。收益率 = 这一行的盈亏 ÷ 累计买入金额。年化收益率 = (1 + 收益率) ^ (365 / 持有天数) − 1。持有天数从第一笔买入算到结束：全部卖掉用最后一笔卖出，持有到结算用结算日，还没结算用现在。不足 1 天按 1 天算。收益率小于或等于 −100% 时，年化显示「—」。年化收益率超过 10000% 时显示「>10000%」。持仓时间从第一笔买入算到同一段结束时间，按实际时长显示，不满 1 天不会进位成 1 天。</li>
         <li>盈亏只统计已经结束的市场：份额已全部卖出，或市场已结算且能确定获胜结果。仍持有的未结算仓位不计入盈亏、胜率、利润因子和夏普。</li>
         <li>卖出按成交价计算；持有到结算时，获胜代币按每份 $1，失败代币按 $0。一个市场的合计盈亏大于 0 记为胜利。</li>
         <li>收益率 = 累计盈亏 ÷ 已结束市场的买入成本。盈亏比 = 平均盈利 ÷ 平均亏损。期望值 = 累计盈亏 ÷ 已结束市场数。利润因子 = 全部盈利 ÷ 全部亏损。</li>

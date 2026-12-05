@@ -517,6 +517,36 @@ function parseList(value) {
   }
 }
 
+export function outcomePriceBook(market) {
+  const outcomes = parseList(market?.outcomes).map((item) => String(item));
+  const prices = parseList(market?.outcomePrices).map((item) => Number(item));
+  const tokens = parseList(market?.clobTokenIds).map((item) => String(item));
+  const byOutcome = {};
+  const byToken = {};
+  outcomes.forEach((name, index) => {
+    const price = prices[index];
+    if (!name || !Number.isFinite(price)) return;
+    byOutcome[name] = price;
+    if (tokens[index]) byToken[tokens[index]] = price;
+  });
+  return { prices: byOutcome, tokenPrices: byToken };
+}
+
+function currentTokenPrice(info, token) {
+  if (!info) return null;
+  const tokenPrices = info.tokenPrices;
+  if (token.tokenId && tokenPrices && Object.prototype.hasOwnProperty.call(tokenPrices, token.tokenId)) {
+    const price = Number(tokenPrices[token.tokenId]);
+    if (Number.isFinite(price)) return price;
+  }
+  const prices = info.prices;
+  if (token.outcome && prices && Object.prototype.hasOwnProperty.call(prices, token.outcome)) {
+    const price = Number(prices[token.outcome]);
+    if (Number.isFinite(price)) return price;
+  }
+  return null;
+}
+
 export function resolvedOutcome(market, settled) {
   if (!settled || !market) return "";
   const outcomes = parseList(market.outcomes);
@@ -542,6 +572,27 @@ function dayKey(timestamp) {
   return Math.floor((timestamp + SHANGHAI_OFFSET) / 86400);
 }
 
+function categoryDisplayedProfit(pnlByMarket) {
+  let profit = 0;
+  for (const entry of pnlByMarket.values()) {
+    if (entry?.pnl == null || !Number.isFinite(entry.pnl)) continue;
+    profit += entry.pnl;
+  }
+  return profit;
+}
+
+function positionReturn(pnl, buyCost, start, end) {
+  if (!(buyCost > DUST)) return { buyCost: null, returnRate: null, annualized: null };
+  if (pnl == null) return { buyCost, returnRate: null, annualized: null };
+  const returnRate = pnl / buyCost;
+  let annualized = null;
+  if (returnRate > -1 && start > 0 && end > 0) {
+    const seconds = Math.max(end - start, 86400);
+    annualized = (1 + returnRate) ** ((365 * 86400) / seconds) - 1;
+  }
+  return { buyCost, returnRate, annualized: Number.isFinite(annualized) ? annualized : null };
+}
+
 function takeCost(lot, take) {
   if (lot.size <= take + DUST) return lot.cost;
   return lot.cost * (take / lot.size);
@@ -557,6 +608,7 @@ function scoreMarkets(rows, infoOf) {
     if (!token) {
       token = {
         conditionId: trade.conditionId,
+        tokenId: trade.tokenId || "",
         outcome: trade.outcome || "",
         lots: [],
         events: [],
@@ -584,9 +636,11 @@ function scoreMarkets(rows, infoOf) {
       token.buyCost += cost;
       token.buyShares += trade.size;
       token.notional += cost;
+      if (token.firstBuyAt == null || trade.timestamp < token.firstBuyAt) token.firstBuyAt = trade.timestamp;
       continue;
     }
     token.notional += trade.price * trade.size;
+    if (token.lastSellAt == null || trade.timestamp > token.lastSellAt) token.lastSellAt = trade.timestamp;
     let remaining = trade.size;
     let proceeds = 0;
     let cost = 0;
@@ -624,6 +678,9 @@ function scoreMarkets(rows, infoOf) {
         events: [],
         open: false,
         unmatched: 0,
+        firstBuyAt: null,
+        lastSellAt: null,
+        heldUntil: null,
       };
       markets.set(token.conditionId, market);
     }
@@ -637,6 +694,12 @@ function scoreMarkets(rows, infoOf) {
     market.holdShares += token.holdShares;
     market.unmatched += token.unmatched;
     market.events.push(...token.events);
+    if (token.firstBuyAt != null && (market.firstBuyAt == null || token.firstBuyAt < market.firstBuyAt)) {
+      market.firstBuyAt = token.firstBuyAt;
+    }
+    if (token.lastSellAt != null && (market.lastSellAt == null || token.lastSellAt > market.lastSellAt)) {
+      market.lastSellAt = token.lastSellAt;
+    }
     const shares = token.lots.reduce((sum, lot) => sum + lot.size, 0);
     const cost = token.lots.reduce((sum, lot) => sum + lot.cost, 0);
     if (shares <= DUST) continue;
@@ -646,6 +709,7 @@ function scoreMarkets(rows, infoOf) {
       const payout = token.outcome === result ? shares : 0;
       const when = info.settledAt ?? token.lastTimestamp;
       market.events.push({ day: dayKey(when), pnl: payout - cost });
+      if (market.heldUntil == null || when > market.heldUntil) market.heldUntil = when;
       if (info.settledAt != null) {
         for (const lot of token.lots) {
           if (lot.size <= DUST || lot.timestamp > info.settledAt) continue;
@@ -655,6 +719,9 @@ function scoreMarkets(rows, infoOf) {
       }
     } else {
       market.open = true;
+      const price = currentTokenPrice(info, token);
+      if (price == null) market.unpriced = true;
+      else market.events.push({ day: dayKey(token.lastTimestamp), pnl: price * shares - cost });
     }
   }
 
@@ -680,9 +747,21 @@ function scoreMarkets(rows, infoOf) {
   }
 
   const marketResults = new Map();
+  const pnlByMarket = new Map();
   for (const market of markets.values()) {
     const decided = !market.open && market.buyCost > DUST;
     marketResults.set(market.conditionId, { decided, win: decided && market.pnl > DUST });
+    const pnl = market.buyCost > DUST && !market.unpriced ? market.pnl : null;
+    const end = market.open
+      ? Math.floor(Date.now() / 1000)
+      : (market.heldUntil ?? market.lastSellAt ?? market.firstBuyAt);
+    const start = market.firstBuyAt;
+    pnlByMarket.set(market.conditionId, {
+      pnl,
+      open: Boolean(market.open),
+      holdSeconds: start > 0 && end > 0 ? Math.max(0, end - start) : null,
+      ...positionReturn(pnl, market.buyCost, start, end),
+    });
   }
 
   const wins = decidedMarkets.filter((market) => market.pnl > DUST);
@@ -775,6 +854,7 @@ function scoreMarkets(rows, infoOf) {
     topWinners,
     topVolume,
     marketResults,
+    pnlByMarket,
   };
 }
 
@@ -924,22 +1004,37 @@ export function computeReport(trades, marketInfo) {
   const performance = scoreMarkets(rows, infoOf);
   const priceBuckets = buyPriceBuckets(rows, performance.marketResults);
   const amountBuckets = buyAmountBuckets(rows, performance.marketResults);
+  const pnlByMarket = performance.pnlByMarket;
   delete performance.marketResults;
+  delete performance.pnlByMarket;
   const marketCount = conditions.size;
   const categories = [...domainCounts.entries()]
     .map(([name, count]) => {
       const score = performance.byDomain.get(name) || { decided: 0, wins: 0 };
+      const trades = tradesByDomain.get(name) || [];
+      const categoryPnl = new Map();
+      for (const trade of trades) {
+        if (categoryPnl.has(trade.conditionId)) continue;
+        const entry = pnlByMarket.get(trade.conditionId);
+        if (entry) categoryPnl.set(trade.conditionId, entry);
+      }
       return {
         name,
         count,
         share: marketCount === 0 ? 0 : count / marketCount,
-        trades: tradesByDomain.get(name) || [],
+        trades,
+        pnlByMarket: categoryPnl,
         decided: score.decided,
         wins: score.wins,
         winRate: score.decided > 0 ? score.wins / score.decided : null,
+        profit: categoryDisplayedProfit(categoryPnl),
       };
     })
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "zh-CN"));
+  const totalProfit = categories.reduce((sum, item) => sum + item.profit, 0);
+  for (const item of categories) {
+    item.profitShare = Math.abs(totalProfit) > DUST ? item.profit / totalProfit : 0;
+  }
   delete performance.byDomain;
 
   return {

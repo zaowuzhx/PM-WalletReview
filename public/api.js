@@ -1,5 +1,5 @@
 import { readReport, writeReport } from "./cache.js";
-import { domainForMarket, domainFromTags, parseTime, resolvedOutcome, settlementOf } from "./metrics.js";
+import { domainForMarket, domainFromTags, outcomePriceBook, parseTime, resolvedOutcome, settlementOf } from "./metrics.js";
 import { COPY_DELAY_SECONDS, COPY_VERSION, COPY_WINDOW_SECONDS, simulateCopies } from "./slippage.js";
 
 const TRADE_LIMIT = 5000;
@@ -280,6 +280,28 @@ export async function loadReport(address, onProgress, signal, options = {}) {
       if (missingResult && !warnings.some((item) => item.includes("市场结果"))) {
         warnings.push("缓存里还没有市场结果。点「重新获取」后，已结算市场会显示获胜结果。");
       }
+      const openIds = cached.marketInfo.filter((entry) => entry?.[1] && !entry[1].settled).map((entry) => entry[0]);
+      if (openIds.length) {
+        try {
+          onProgress?.("正在读取当前筹码价格…");
+          const quoted = await fetchMarkets(openIds, onProgress, signal);
+          const books = new Map();
+          for (const market of quoted) {
+            const id = String(market.conditionId || "").toLowerCase();
+            if (id) books.set(id, outcomePriceBook(market));
+          }
+          cached.marketInfo = cached.marketInfo.map(([id, info]) => {
+            const book = books.get(String(id).toLowerCase());
+            return book ? [id, { ...info, ...book }] : [id, info];
+          });
+          await writeReport(address, cached);
+        } catch (error) {
+          if (signal?.aborted || error?.name === "AbortError") throw error;
+          if (!warnings.some((item) => item.includes("筹码价格"))) {
+            warnings.push("当前筹码价格没有读到，未结算且仍持有的市场盈亏显示为「—」。");
+          }
+        }
+      }
       let tapeFetched = false;
       if (cached.copyVersion !== COPY_VERSION) {
         onProgress?.("正在估算跟单滑点…");
@@ -359,10 +381,12 @@ export async function loadReport(address, onProgress, signal, options = {}) {
     const market = byCondition.get(id);
     const slug = market?.events?.[0]?.slug;
     const eventDomain = slug ? eventDomains.get(slug) : null;
-    if (market) {
+      if (market) {
       const settlement = settlementOf(market);
+      const book = outcomePriceBook(market);
       marketInfo.set(id, {
         ...settlement,
+        ...book,
         domain: [eventDomain, domainForMarket(market)].find((name) => name && name !== "其他") || "其他",
         title: market.question || "",
         result: resolvedOutcome(market, settlement.settled),
