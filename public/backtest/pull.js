@@ -302,6 +302,73 @@ const PMPull = (() => {
     }
   }
 
+  async function saveStored(quotes) {
+    if (!quotes || !quotes.length) return;
+    const existing = await loadStored();
+    const byId = new Map(existing.map((market) => [String(market.id), market]));
+    const db = await openDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, "readwrite");
+      const store = tx.objectStore(STORE);
+      for (const quote of quotes) {
+        const prev = byId.get(String(quote.id));
+        store.put(prev ? mergeOne(prev, quote) : quote);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  function dayKey(ts) {
+    return new Date(ts * 1000).toISOString().slice(0, 10);
+  }
+
+  function filterQuotes(markets, query) {
+    const rows = Array.isArray(markets) ? markets : [];
+    if (!query) return rows.slice();
+    const days = query.days && query.days.length ? new Set(query.days.map(String)) : null;
+    return rows.filter((market) => {
+      const day = dayKey(market.t);
+      if (query.from && day < query.from) return false;
+      if (query.to && day > query.to) return false;
+      if (query.minVolume && market.v < query.minVolume) return false;
+      if (query.category === "all") {
+        if (!POLITICS.has(market.c)) return false;
+      } else if (query.category && market.c !== query.category) {
+        return false;
+      }
+      return true;
+    }).map((market) => {
+      if (!days) return market;
+      return {
+        ...market,
+        o: (market.o || []).map((leg) => {
+          const series = {};
+          for (const [day, points] of Object.entries(leg[2] || {})) {
+            if (days.has(day)) series[day] = points;
+          }
+          return [leg[0], leg[1], series];
+        }),
+      };
+    });
+  }
+
+  function quotesSearch(query, offset, limit) {
+    const params = new URLSearchParams();
+    params.set("offset", String(offset));
+    params.set("limit", String(limit));
+    if (query && query.from) params.set("from", query.from);
+    if (query && query.to) params.set("to", query.to);
+    if (query && query.category) params.set("category", query.category);
+    if (query && query.minVolume) params.set("minVolume", String(query.minVolume));
+    if (query && query.days && query.days.length) params.set("days", query.days.join(","));
+    if (query && query.afterTs != null && query.afterId) {
+      params.set("afterTs", String(query.afterTs));
+      params.set("afterId", String(query.afterId));
+    }
+    return params.toString();
+  }
+
   async function saveQuotes(quotes) {
     if (!quotes.length) return;
     const db = await openDb();
@@ -315,14 +382,18 @@ const PMPull = (() => {
     await saveRemote(quotes);
   }
 
-  async function loadRemote() {
+  async function loadRemote(query, onProgress) {
     const markets = [];
+    const filtered = Boolean(query && (query.from || query.to || query.category || query.days));
     let offset = 0;
-    let limit = 40;
+    let limit = filtered ? 200 : 40;
+    let afterTs = null;
+    let afterId = "";
     let attempts = 0;
     try {
       for (;;) {
-        const resp = await fetch(`/api/quotes?offset=${offset}&limit=${limit}`);
+        const pageQuery = { ...(query || {}), afterTs, afterId };
+        const resp = await fetch(`/api/quotes?${quotesSearch(pageQuery, offset, limit)}`);
         if (!resp.ok) {
           attempts += 1;
           if (attempts <= 4) {
@@ -335,14 +406,22 @@ const PMPull = (() => {
         const data = await resp.json();
         const batch = Array.isArray(data.markets) ? data.markets : [];
         markets.push(...batch);
+        if (onProgress) onProgress(markets.length);
         if (data.done || batch.length < limit) break;
-        offset = Number.isFinite(data.nextOffset) ? data.nextOffset : offset + batch.length;
-        if (offset > 20000) break;
+        if (data.nextAfterTs != null && data.nextAfterId) {
+          if (String(data.nextAfterId) === String(afterId) && data.nextAfterTs === afterTs) break;
+          afterTs = data.nextAfterTs;
+          afterId = data.nextAfterId;
+        } else {
+          offset = Number.isFinite(data.nextOffset) ? data.nextOffset : offset + batch.length;
+        }
+        if (markets.length > 20000) break;
       }
+      if (markets.length) await saveStored(markets);
       return markets;
     } catch (error) {
       if (markets.length) return markets;
-      const stored = await loadStored();
+      const stored = filterQuotes(await loadStored(), query);
       if (stored.length) return stored;
       throw error;
     }
@@ -512,5 +591,5 @@ const PMPull = (() => {
     return fresh;
   }
 
-  return { pullRange, testPull, loadStored, loadRemote, saveRemote, mergeQuotes };
+  return { pullRange, testPull, loadStored, saveStored, loadRemote, saveRemote, mergeQuotes, filterQuotes };
 })();

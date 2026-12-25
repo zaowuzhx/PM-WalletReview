@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Polymarket 回测</title>
-<link rel="stylesheet" href="app.css?v=23">
+<link rel="stylesheet" href="app.css?v=25">
 </head>
 <body>
 <header class="topbar">
@@ -24,7 +24,7 @@
     <p class="kicker">Polymarket · 回测</p>
     <h1 id="page-title">结算前买入，持有到结算</h1>
   </div>
-  <p class="lede" id="coverage">正在读取已下载的价格…</p>
+  <p class="lede" id="coverage">选好条件后点开始回测。</p>
 </header>
 
 <nav class="tabs" id="strategy-tabs">
@@ -105,11 +105,14 @@
     <input id="fees" type="checkbox" checked>
     扣吃单手续费
   </label>
+  <label class="check">
+    <button id="run-backtest" type="button">开始回测</button>
+  </label>
 </section>
 
-<section class="panel">
-  <h2>从接口补数据</h2>
-  <p class="scope">直接从 Polymarket 拉这段结算日的市场和价格，补进当前页面。已有价格的市场会跳过。结果会写入数据库，两个回测页都能用。</p>
+<details class="panel fold-panel">
+  <summary>从接口补数据</summary>
+  <p class="scope">直接从 Polymarket 拉这段结算日的市场和价格。已有价格的市场会跳过。结果会写入数据库，两个回测页都能用。</p>
   <div class="controls fetch-controls">
     <label>结算从
       <input id="pull-from" type="date" value="2025-10-01">
@@ -155,58 +158,59 @@
       <span id="pull-progress-time"></span>
     </p>
   </div>
-  <div class="inventory" id="inventory">
-    <h3>当前已有数据</h3>
-    <p class="scope" id="inventory-scope">正在统计已载入的价格…</p>
-    <div class="inventory-split" id="inventory-tables">
-      <div>
-        <h4>按类别</h4>
-        <div class="table-wrap">
-          <table id="inventory-cats">
-            <thead>
-              <tr><th>类别</th><th>市场</th><th>结算从</th><th>到</th></tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
-      </div>
-      <div>
-        <h4>按结算月</h4>
-        <div class="table-wrap">
-          <table id="inventory-months">
-            <thead>
-              <tr><th>月份</th><th>市场</th></tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
+</details>
+
+<details class="panel fold-panel" id="inventory">
+  <summary>当前已有数据</summary>
+  <p class="scope" id="inventory-scope">展开后显示浏览器里已经有的价格。</p>
+  <div class="inventory-split" id="inventory-tables" hidden>
+    <div>
+      <h4>按类别</h4>
+      <div class="table-wrap">
+        <table id="inventory-cats">
+          <thead>
+            <tr><th>类别</th><th>市场</th><th>结算从</th><th>到</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
       </div>
     </div>
-    <h4 id="inventory-days-title">结算前天数</h4>
-    <div class="table-wrap" id="inventory-days-wrap">
-      <table id="inventory-days">
-        <thead>
-          <tr><th>结算前</th><th>有价格的市场</th></tr>
-        </thead>
-        <tbody></tbody>
-      </table>
-    </div>
-    <h4 id="inventory-markets-title">市场列表</h4>
-    <div class="table-wrap" id="inventory-markets-wrap">
-      <table id="inventory-markets">
-        <thead>
-          <tr><th>结算</th><th>市场</th><th>类别</th><th>有价格的天数</th><th>成交额</th></tr>
-        </thead>
-        <tbody></tbody>
-      </table>
-    </div>
-    <div class="pager" id="inventory-pager">
-      <button id="inventory-prev" type="button">上一页</button>
-      <span id="inventory-page">第 1 / 1 页</span>
-      <button id="inventory-next" type="button">下一页</button>
+    <div>
+      <h4>按结算月</h4>
+      <div class="table-wrap">
+        <table id="inventory-months">
+          <thead>
+            <tr><th>月份</th><th>市场</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
   </div>
-</section>
+  <h4 id="inventory-days-title" hidden>结算前天数</h4>
+  <div class="table-wrap" id="inventory-days-wrap" hidden>
+    <table id="inventory-days">
+      <thead>
+        <tr><th>结算前</th><th>有价格的市场</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <h4 id="inventory-markets-title" hidden>市场列表</h4>
+  <div class="table-wrap" id="inventory-markets-wrap" hidden>
+    <table id="inventory-markets">
+      <thead>
+        <tr><th>结算</th><th>市场</th><th>类别</th><th>有价格的天数</th><th>成交额</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="pager" id="inventory-pager" hidden>
+    <button id="inventory-prev" type="button">上一页</button>
+    <span id="inventory-page">第 1 / 1 页</span>
+    <button id="inventory-next" type="button">下一页</button>
+  </div>
+</details>
 
 <p class="note" id="note"></p>
 
@@ -280,7 +284,7 @@
   </div>
 </section>
 
-<script src="pull.js?v=13"></script>
-<script src="app.js?v=33"></script>
+<script src="pull.js?v=16"></script>
+<script src="app.js?v=35"></script>
 </body>
 </html>
