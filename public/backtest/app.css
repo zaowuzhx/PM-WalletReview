@@ -218,12 +218,12 @@ input, select {
 
 .stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
   gap: 12px;
   margin-top: 14px;
 }
 
-.stats.wide { grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); }
+.stats.wide { grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); }
 
 .stat {
   padding: 14px 16px;

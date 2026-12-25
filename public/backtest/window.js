@@ -64,6 +64,23 @@ function pct(n) {
   return `${(n * 100).toFixed(1)}%`;
 }
 
+function rangeDays(fromIso, toIso) {
+  if (!fromIso || !toIso || fromIso > toIso) return 0;
+  const fromMs = Date.parse(`${fromIso}T00:00:00Z`);
+  const toMs = Date.parse(`${toIso}T00:00:00Z`);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 0;
+  return Math.round((toMs - fromMs) / 86400000) + 1;
+}
+
+function annualized(rate, days) {
+  if (rate == null || !Number.isFinite(rate) || !(days > 0)) return null;
+  return rate * 365 / days;
+}
+
+function pctOrDash(rate) {
+  return rate == null || !Number.isFinite(rate) ? "—" : pct(rate);
+}
+
 function cls(n) {
   return n > 0.5 ? "pos" : n < -0.5 ? "neg" : "";
 }
@@ -439,9 +456,10 @@ function render() {
     ? "资金从买入锁到提前卖出；没卖出的锁到结算。"
     : "资金从买入锁到该市场结算。";
   const winDef = params.selling ? "胜率是净盈亏为正的笔数除以触发笔数。" : "胜率是结算为赢的笔数除以触发笔数。";
-  const useLine = "占用是当时还没平仓的买入金额加买入手续费。月平均是这段时间里有持仓的每个月，按时间平均同时押着多少钱，再按月份平均。收益率是净盈亏除以月平均占用。";
-  $("stats-scope").textContent = `${scope}这里每一笔信号都做成。${winDef}${useLine}`;
-  $("bankroll-scope").textContent = `${scope}${lock}钱不够是买入时闲钱不够这一笔，价格和成交额那些条件已经筛过。同一时刻有多笔时，先买累计成交额更高的市场。胜率和盈亏只算做成的笔。${useLine}`;
+  const useLine = "占用是当时还没平仓的买入金额加买入手续费。月平均是这段时间里有持仓的每个月，按时间平均同时押着多少钱，再按月份平均。交易资金收益率是净盈亏除以月平均占用。";
+  const annualLine = "折合年化是区间收益率乘以 365，再除以结算区间天数。天数含首尾，按 UTC。";
+  $("stats-scope").textContent = `${scope}这里每一笔信号都做成。${winDef}${useLine}占用资金收益率是净盈亏除以最大资金占用，最大资金占用当作一开始要准备的本金。${annualLine}`;
+  $("bankroll-scope").textContent = `${scope}${lock}钱不够是买入时闲钱不够这一笔，价格和成交额那些条件已经筛过。同一时刻有多笔时，先买累计成交额更高的市场。胜率和盈亏只算做成的笔。${useLine}占用资金收益率是盈利除以起始资金，闲置现金也算占用成本。${annualLine}`;
   $("cats-scope").textContent = `${scope}按市场类别拆开。每一笔都做成。`;
   $("months-scope").textContent = `${scope}按结算日所在的 UTC 月份。累计是从窗口里最早的月份加到当月。`;
 
@@ -454,10 +472,16 @@ function render() {
   const avg = trades.length ? trades.reduce((s, t) => s + t.price, 0) / trades.length : 0;
   const peak = peakOpen(trades);
   const use = capitalUse(trades, params.from, params.to);
-  const yieldText = use && use.monthlyAvg ? pct(net / use.monthlyAvg) : "—";
+  const days = rangeDays(params.from, params.to);
+  const tradeYield = use && use.monthlyAvg ? net / use.monthlyAvg : null;
+  const occupiedYield = use && use.peak ? net / use.peak : null;
+  const yieldText = pctOrDash(tradeYield);
+  const occupiedYieldText = pctOrDash(occupiedYield);
+  const yieldAnnualText = pctOrDash(annualized(tradeYield, days));
+  const occupiedAnnualText = pctOrDash(annualized(occupiedYield, days));
 
   $("note").textContent = trades.length
-    ? `窗口里有价格的市场 ${covered.toLocaleString("zh-CN")} 个，触发 ${trades.length.toLocaleString("zh-CN")} 笔。${params.selling ? `提前卖出 ${soldCount.toLocaleString("zh-CN")} 笔，其余持有到结算。` : ""}最挤时 ${peak} 笔同时开着。全部做成投入 ${Math.round(invested).toLocaleString("zh-CN")} 美元，扣费前 ${money(gross)} 美元，手续费 ${fees.toFixed(0)} 美元，净盈亏 ${money(net)} 美元，收益率 ${yieldText}。`
+    ? `窗口里有价格的市场 ${covered.toLocaleString("zh-CN")} 个，触发 ${trades.length.toLocaleString("zh-CN")} 笔。${params.selling ? `提前卖出 ${soldCount.toLocaleString("zh-CN")} 笔，其余持有到结算。` : ""}最挤时 ${peak} 笔同时开着。全部做成投入 ${Math.round(invested).toLocaleString("zh-CN")} 美元，扣费前 ${money(gross)} 美元，手续费 ${fees.toFixed(0)} 美元，净盈亏 ${money(net)} 美元，交易资金收益率 ${yieldText}，折合年化 ${yieldAnnualText}，占用资金收益率 ${occupiedYieldText}，折合年化 ${occupiedAnnualText}。`
     : `当前筛选下没有成交。窗口里有价格的市场 ${covered.toLocaleString("zh-CN")} 个。`;
 
   const cards = [
@@ -467,13 +491,16 @@ function render() {
     ["净盈亏", money(net)],
     ["最大资金占用", use ? dollars(use.peak) : "—"],
     ["月平均资金占用", use ? dollars(use.monthlyAvg) : "—"],
-    ["收益率", yieldText],
+    ["交易资金收益率", yieldText],
+    ["交易资金收益率年化", yieldAnnualText],
+    ["占用资金收益率", occupiedYieldText],
+    ["占用资金收益率年化", occupiedAnnualText],
   ];
   $("stats").replaceChildren(
     ...cards.map(([k, v]) => {
       const el = document.createElement("div");
       el.className = "stat";
-      const colored = k === "净盈亏" || k === "收益率";
+      const colored = k === "净盈亏" || k.includes("收益率");
       el.innerHTML = `<span>${k}</span><b class="${colored ? cls(net) : ""}">${v}</b>`;
       return el;
     })
@@ -486,13 +513,17 @@ function render() {
       const s = simulate(trades, b);
       const book = capitalUse(s.takenRows, params.from, params.to);
       const bookYield = book && book.monthlyAvg ? s.profit / book.monthlyAvg : null;
+      const bookOccupiedYield = b ? s.profit / b : null;
       return [
         Math.round(b).toLocaleString("zh-CN"),
         Math.round(s.final).toLocaleString("zh-CN"),
         { html: money(s.profit), cls: cls(s.profit) },
         book ? dollars(book.peak) : "—",
         book ? dollars(book.monthlyAvg) : "—",
-        { html: bookYield === null ? "—" : pct(bookYield), cls: cls(s.profit) },
+        { html: pctOrDash(bookYield), cls: cls(s.profit) },
+        { html: pctOrDash(annualized(bookYield, days)), cls: cls(s.profit) },
+        { html: pctOrDash(bookOccupiedYield), cls: cls(s.profit) },
+        { html: pctOrDash(annualized(bookOccupiedYield, days)), cls: cls(s.profit) },
         `${s.taken} / ${s.skipped}`,
         `${s.wins} / ${s.losses}`,
         s.taken ? pct(s.wins / s.taken) : "—",
