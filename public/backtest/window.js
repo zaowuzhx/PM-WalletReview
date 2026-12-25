@@ -604,7 +604,7 @@ function setupRange() {
     catCounts[market.c] = (catCounts[market.c] || 0) + 1;
   }
   if (!Number.isFinite(minT) || !maxT) {
-    $("coverage").textContent = "还没有价格。先到单日买入页补拉，数据会留在这台浏览器里。";
+    $("coverage").textContent = "还没有价格。先到单日买入页补拉。";
     return;
   }
   const yearStart = maxT - 365 * 86400;
@@ -650,11 +650,15 @@ function syncExit() {
 }
 
 async function main() {
-  const resp = await fetch("quotes.json");
-  DATA = resp.ok ? await resp.json() : { markets: [] };
-  if (!DATA.markets) DATA.markets = [];
+  const remote = await PMPull.loadRemote();
+  DATA = { markets: remote };
   const stored = await PMPull.loadStored();
-  if (stored.length) DATA.markets = PMPull.mergeQuotes(DATA.markets, stored);
+  if (stored.length) {
+    const remoteIds = new Set(DATA.markets.map((market) => String(market.id)));
+    const missing = stored.filter((market) => !remoteIds.has(String(market.id)));
+    DATA.markets = PMPull.mergeQuotes(DATA.markets, stored);
+    if (missing.length) await PMPull.saveRemote(missing);
+  }
   setupRange();
   for (const id of ["from", "to", "day-from", "day-to", "threshold", "stake", "volume", "bankrolls", "fees", "category", "sell-mode", "profit-pct", "sell-days", "sell-lo", "sell-hi"]) {
     $(id).addEventListener("input", () => {

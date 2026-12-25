@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Polymarket 回测</title>
-<link rel="stylesheet" href="app.css?v=18">
+<link rel="stylesheet" href="app.css?v=23">
 </head>
 <body>
 <header class="topbar">
@@ -12,6 +12,7 @@
   <nav aria-label="页面">
     <a href="/" target="_blank" rel="noopener">地址查看</a>
     <a href="/backtest/" aria-current="page">策略回测</a>
+    <a href="/monitor/">市场监控</a>
   </nav>
 </header>
 <nav class="pages" aria-label="回测页面">
@@ -108,7 +109,7 @@
 
 <section class="panel">
   <h2>从接口补数据</h2>
-  <p class="scope">直接从 Polymarket 拉这段结算日的市场和价格，补进当前页面。已有价格的市场会跳过。结果保存在这台浏览器里，两个回测页都能用。</p>
+  <p class="scope">直接从 Polymarket 拉这段结算日的市场和价格，补进当前页面。已有价格的市场会跳过。结果会写入数据库，两个回测页都能用。</p>
   <div class="controls fetch-controls">
     <label>结算从
       <input id="pull-from" type="date" value="2025-10-01">
@@ -135,9 +136,76 @@
     </label>
     <label class="check">
       <button id="pull-go" type="button">开始补拉</button>
+      <button id="pull-test" type="button">测试一下</button>
     </label>
+    <div class="quick-dates" id="pull-quick-dates">
+      <button type="button" data-months="3">最近3个月</button>
+      <button type="button" data-months="6">最近6个月</button>
+      <button type="button" data-months="9">最近9个月</button>
+      <button type="button" data-months="12">最近12个月</button>
+    </div>
   </div>
-  <p class="hint" id="fetch-status">空闲。按一个市场拉一次价格，区间越长越慢。</p>
+  <p class="hint" id="fetch-status">空闲。按一个市场拉一次价格，区间越长越慢。补拉期间请保持本地服务运行。</p>
+  <div class="pull-progress" id="pull-progress" hidden>
+    <div class="pull-progress-track" id="pull-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div class="pull-progress-fill" id="pull-progress-fill"></div>
+    </div>
+    <p class="pull-progress-meta">
+      <span id="pull-progress-label">0%</span>
+      <span id="pull-progress-time"></span>
+    </p>
+  </div>
+  <div class="inventory" id="inventory">
+    <h3>当前已有数据</h3>
+    <p class="scope" id="inventory-scope">正在统计已载入的价格…</p>
+    <div class="inventory-split" id="inventory-tables">
+      <div>
+        <h4>按类别</h4>
+        <div class="table-wrap">
+          <table id="inventory-cats">
+            <thead>
+              <tr><th>类别</th><th>市场</th><th>结算从</th><th>到</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+      <div>
+        <h4>按结算月</h4>
+        <div class="table-wrap">
+          <table id="inventory-months">
+            <thead>
+              <tr><th>月份</th><th>市场</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <h4 id="inventory-days-title">结算前天数</h4>
+    <div class="table-wrap" id="inventory-days-wrap">
+      <table id="inventory-days">
+        <thead>
+          <tr><th>结算前</th><th>有价格的市场</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <h4 id="inventory-markets-title">市场列表</h4>
+    <div class="table-wrap" id="inventory-markets-wrap">
+      <table id="inventory-markets">
+        <thead>
+          <tr><th>结算</th><th>市场</th><th>类别</th><th>有价格的天数</th><th>成交额</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="pager" id="inventory-pager">
+      <button id="inventory-prev" type="button">上一页</button>
+      <span id="inventory-page">第 1 / 1 页</span>
+      <button id="inventory-next" type="button">下一页</button>
+    </div>
+  </div>
 </section>
 
 <p class="note" id="note"></p>
@@ -212,7 +280,7 @@
   </div>
 </section>
 
-<script src="pull.js?v=1"></script>
-<script src="app.js?v=23"></script>
+<script src="pull.js?v=13"></script>
+<script src="app.js?v=33"></script>
 </body>
 </html>

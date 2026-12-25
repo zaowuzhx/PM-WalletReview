@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>市场监控 · Polymarket</title>
+  <link rel="stylesheet" href="/monitor/app.css?v=7">
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand">Polymarket</span>
+    <nav aria-label="页面">
+      <a href="/">地址查看</a>
+      <a href="/backtest/">策略回测</a>
+      <a href="/monitor/" aria-current="page">市场监控</a>
+    </nav>
+  </header>
+  <main>
+    <header class="mast">
+      <p class="kicker">Polymarket · 监控</p>
+      <h1>市场监控</h1>
+      <p class="lede">每个任务可单独设置结束天数、价格区间、成交额和类别。保存后立刻扫一遍，之后每 6 小时自动再扫。扫到的市场可以记下加仓，已有持仓会提示，结算后自动计算盈亏。</p>
+    </header>
+
+    <section class="panel">
+      <h2>新建任务</h2>
+      <form id="task-form">
+        <label>任务名称
+          <input id="name" maxlength="40" placeholder="例如：选举临近高概率" required>
+        </label>
+        <label>距离结束小于（天）
+          <input id="days" type="number" min="0.1" max="365" step="0.1" value="7" required>
+        </label>
+        <label>价格大于
+          <input id="price-min" type="number" min="0" max="1" step="0.01" value="0.8" required>
+        </label>
+        <label>价格小于
+          <input id="price-max" type="number" min="0" max="1" step="0.01" value="0.95" required>
+        </label>
+        <label>累计成交额大于（美元）
+          <input id="min-volume" type="number" min="0" step="1000" value="10000" required>
+        </label>
+        <label>类别
+          <select id="category"></select>
+        </label>
+        <label class="check">
+          <input id="enabled" type="checkbox" checked>
+          启用自动扫描
+        </label>
+        <div class="actions">
+          <button id="save" type="submit">保存任务</button>
+        </div>
+      </form>
+      <p id="form-status" class="status" role="status"></p>
+    </section>
+
+    <section class="panel">
+      <div class="section-head">
+        <h2>监控任务</h2>
+        <button id="reload" type="button">刷新列表</button>
+      </div>
+      <p id="list-status" class="status" role="status">正在读取任务…</p>
+      <div id="task-list"></div>
+    </section>
+  </main>
+  <dialog id="edit-dialog">
+    <h2>编辑任务</h2>
+    <form id="edit-form">
+      <input type="hidden" id="edit-id">
+      <label>任务名称
+        <input id="edit-name" maxlength="40" required>
+      </label>
+      <label>距离结束小于（天）
+        <input id="edit-days" type="number" min="0.1" max="365" step="0.1" required>
+      </label>
+      <label>价格大于
+        <input id="edit-price-min" type="number" min="0" max="1" step="0.01" required>
+      </label>
+      <label>价格小于
+        <input id="edit-price-max" type="number" min="0" max="1" step="0.01" required>
+      </label>
+      <label>累计成交额大于（美元）
+        <input id="edit-min-volume" type="number" min="0" step="1000" required>
+      </label>
+      <label>类别
+        <select id="edit-category"></select>
+      </label>
+      <label class="check">
+        <input id="edit-enabled" type="checkbox">
+        启用自动扫描
+      </label>
+      <div class="actions">
+        <button id="edit-save" type="submit">保存修改</button>
+        <button id="edit-cancel" type="button" class="ghost">取消</button>
+      </div>
+    </form>
+    <p id="edit-status" class="status" role="status"></p>
+  </dialog>
+  <script type="module" src="/monitor/app.js?v=10"></script>
+</body>
+</html>

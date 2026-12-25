@@ -19,7 +19,9 @@ const extraLoaded = new Set();
 let extraLoading = null;
 
 const ORDER_PAGE_SIZE = 20;
+const INVENTORY_PAGE_SIZE = 20;
 let orderPage = 1;
+let inventoryPage = 1;
 let orderFilter = "all";
 let exportOrders = [];
 
@@ -564,7 +566,119 @@ function renderOrders(orders) {
   };
 }
 
+function marketDays(market) {
+  const days = new Set();
+  for (const leg of market.o || []) {
+    for (const day of Object.keys(leg[2] || {})) days.add(Number(day));
+  }
+  return [...days].filter((day) => Number.isFinite(day)).sort((a, b) => a - b);
+}
+
+function daySpan(days) {
+  if (!days.length) return "—";
+  const parts = [];
+  let start = days[0];
+  let prev = days[0];
+  for (let i = 1; i <= days.length; i += 1) {
+    const day = days[i];
+    if (day === prev + 1) {
+      prev = day;
+      continue;
+    }
+    parts.push(start === prev ? String(start) : `${start}–${prev}`);
+    start = day;
+    prev = day;
+  }
+  return parts.join("、");
+}
+
+function setInventoryVisible(hasData) {
+  $("inventory-tables").hidden = !hasData;
+  $("inventory-days-title").hidden = !hasData;
+  $("inventory-days-wrap").hidden = !hasData;
+  $("inventory-markets-title").hidden = !hasData;
+  $("inventory-markets-wrap").hidden = !hasData;
+  $("inventory-pager").hidden = !hasData;
+}
+
+function renderInventory() {
+  if (!DATA) return;
+  const markets = DATA.markets || [];
+  if (!markets.length) {
+    $("inventory-scope").textContent = "当前还没有价格。补拉完成后，已有市场会列在这里。";
+    setInventoryVisible(false);
+    return;
+  }
+
+  let minT = Infinity;
+  let maxT = 0;
+  const byCat = new Map();
+  const byMonth = new Map();
+  const byDay = new Map();
+  for (const market of markets) {
+    if (market.t < minT) minT = market.t;
+    if (market.t > maxT) maxT = market.t;
+    const cat = byCat.get(market.c) || { n: 0, minT: Infinity, maxT: 0 };
+    cat.n += 1;
+    if (market.t < cat.minT) cat.minT = market.t;
+    if (market.t > cat.maxT) cat.maxT = market.t;
+    byCat.set(market.c, cat);
+    const month = monthKey(market.t);
+    byMonth.set(month, (byMonth.get(month) || 0) + 1);
+    for (const day of marketDays(market)) {
+      byDay.set(day, (byDay.get(day) || 0) + 1);
+    }
+  }
+
+  $("inventory-scope").textContent = `当前已载入 ${markets.length.toLocaleString("zh-CN")} 个市场，结算日 ${dayKey(minT)} 到 ${dayKey(maxT)}，按 UTC。`;
+  setInventoryVisible(true);
+
+  fillTable(
+    $("inventory-cats"),
+    [...byCat.entries()]
+      .sort((a, b) => b[1].n - a[1].n)
+      .map(([name, s]) => [
+        CAT_LABEL[name] || name,
+        s.n.toLocaleString("zh-CN"),
+        dayKey(s.minT),
+        dayKey(s.maxT),
+      ])
+  );
+  fillTable(
+    $("inventory-months"),
+    [...byMonth.entries()]
+      .sort((a, b) => a[0] < b[0] ? -1 : 1)
+      .map(([name, n]) => [name, n.toLocaleString("zh-CN")])
+  );
+  fillTable(
+    $("inventory-days"),
+    [...byDay.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([day, n]) => [`${day} 天`, n.toLocaleString("zh-CN")])
+  );
+
+  const ordered = markets.slice().sort((a, b) => b.t - a.t || String(a.q).localeCompare(String(b.q), "zh-CN"));
+  const pages = Math.max(1, Math.ceil(ordered.length / INVENTORY_PAGE_SIZE));
+  if (inventoryPage > pages) inventoryPage = pages;
+  if (inventoryPage < 1) inventoryPage = 1;
+  const start = (inventoryPage - 1) * INVENTORY_PAGE_SIZE;
+  fillTable(
+    $("inventory-markets"),
+    ordered.slice(start, start + INVENTORY_PAGE_SIZE).map((market) => [
+      dayKey(market.t),
+      market.u ? { href: market.u, text: market.q } : market.q,
+      CAT_LABEL[market.c] || market.c,
+      daySpan(marketDays(market)),
+      Math.round(market.v).toLocaleString("zh-CN"),
+    ])
+  );
+  $("inventory-page").textContent = `第 ${inventoryPage} / ${pages} 页，每页 ${INVENTORY_PAGE_SIZE} 个`;
+  $("inventory-prev").disabled = inventoryPage <= 1;
+  $("inventory-next").disabled = inventoryPage >= pages;
+}
+
 function setupDays() {
+  renderInventory();
   const counts = new Map();
   for (const market of DATA.markets) {
     const days = new Set();
@@ -601,7 +715,7 @@ function setupDays() {
     if (market.t > maxT) maxT = market.t;
   }
   if (!DATA.markets.length || !maxT) {
-    $("coverage").textContent = "还没有价格。在下方填写结算日期后点开始补拉，数据会留在这台浏览器里。";
+    $("coverage").textContent = "还没有价格。在下方填写结算日期后点开始补拉。";
     return;
   }
   $("from").value = dayKey(minT);
@@ -619,6 +733,10 @@ function setupDays() {
 async function ensureExtra(cat) {
   const url = EXTRA_URL[cat];
   if (!url || extraLoaded.has(cat)) return;
+  if (DATA.markets.some((market) => market.c === cat)) {
+    extraLoaded.add(cat);
+    return;
+  }
   if (extraLoading) await extraLoading;
   if (extraLoaded.has(cat)) return;
   const run = (async () => {
@@ -654,8 +772,8 @@ async function reloadData() {
   const day = $("days").value;
   const buyDay = $("buy-days").value;
   const sellDay = $("sell-days").value;
-  const resp = await fetch("quotes.json?ts=" + Date.now());
-  DATA = await resp.json();
+  const markets = await PMPull.loadRemote();
+  DATA = { markets };
   const loaded = [...extraLoaded];
   extraLoaded.clear();
   setupDays();
@@ -669,27 +787,126 @@ async function reloadData() {
   render();
 }
 
-async function startPull() {
-  const button = $("pull-go");
+function pullParams() {
+  return {
+    from: $("pull-from").value,
+    to: $("pull-to").value,
+    days: Math.round(Number($("pull-days").value) || 5),
+    category: $("pull-category").value,
+    minVolume: Number($("pull-volume").value) || 0,
+  };
+}
+
+let pullClock = 0;
+let pullClockTimer = null;
+
+function formatElapsed(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(sec / 60);
+  return `${min}:${String(sec % 60).padStart(2, "0")}`;
+}
+
+function setPullProgress(payload) {
+  const box = $("pull-progress");
+  const fill = $("pull-progress-fill");
+  const track = $("pull-progress-track");
+  const label = $("pull-progress-label");
+  if (!payload || payload.hidden) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  if (payload.indeterminate || !payload.total) {
+    box.classList.add("is-indeterminate");
+    fill.style.width = "35%";
+    track.setAttribute("aria-valuenow", "0");
+    label.textContent = payload.listed
+      ? `已拿到 ${payload.listed.toLocaleString("zh-CN")} 个事件`
+      : "进行中";
+    return;
+  }
+  box.classList.remove("is-indeterminate");
+  const done = Math.max(0, Number(payload.done) || 0);
+  const total = Math.max(1, Number(payload.total) || 1);
+  const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+  fill.style.width = `${pct}%`;
+  track.setAttribute("aria-valuemax", String(total));
+  track.setAttribute("aria-valuenow", String(done));
+  label.textContent = `${done.toLocaleString("zh-CN")} / ${total.toLocaleString("zh-CN")} · ${pct}%`;
+}
+
+function applyPullReport(payload) {
+  if (typeof payload === "string") {
+    $("fetch-status").textContent = payload;
+    return;
+  }
+  if (payload && payload.text) $("fetch-status").textContent = payload.text;
+  setPullProgress(payload);
+}
+
+function setPullBusy(busy) {
+  $("pull-go").disabled = busy;
+  $("pull-test").disabled = busy;
+  if (busy) {
+    pullClock = Date.now();
+    setPullProgress({ indeterminate: true });
+    $("pull-progress-time").textContent = "已用时 0:00";
+    if (!pullClockTimer) {
+      pullClockTimer = setInterval(() => {
+        $("pull-progress-time").textContent = `已用时 ${formatElapsed(Date.now() - pullClock)}`;
+      }, 1000);
+    }
+    return;
+  }
+  if (pullClockTimer) {
+    clearInterval(pullClockTimer);
+    pullClockTimer = null;
+  }
+  if (!$("pull-progress").hidden) {
+    $("pull-progress-time").textContent = `用时 ${formatElapsed(Date.now() - pullClock)}`;
+  }
+}
+
+async function startTest() {
   const status = $("fetch-status");
-  const from = $("pull-from").value;
-  const to = $("pull-to").value;
-  if (!from || !to || from > to) {
+  const params = pullParams();
+  if (!params.from || !params.to || params.from > params.to) {
     status.textContent = "开始日不能晚于结束日。";
     return;
   }
-  button.disabled = true;
+  setPullBusy(true);
   try {
+    const result = await PMPull.testPull(params, applyPullReport);
+    status.textContent = `测试通过。数据库正常，这一段先看到 ${result.markets.toLocaleString("zh-CN")} 个符合条件的市场，试拉「${result.question}」拿到 ${result.points.toLocaleString("zh-CN")} 个价格点。可以开始补拉。`;
+    setPullProgress({ done: 1, total: 1 });
+  } catch (err) {
+    status.textContent = `测试失败：${err.message}`;
+  } finally {
+    setPullBusy(false);
+  }
+}
+
+async function startPull() {
+  const status = $("fetch-status");
+  const params = pullParams();
+  if (!params.from || !params.to || params.from > params.to) {
+    status.textContent = "开始日不能晚于结束日。";
+    return;
+  }
+  setPullBusy(true);
+  try {
+    status.textContent = "正在核对已有价格。补拉期间请保持本地服务运行。";
+    try {
+      const remote = await PMPull.loadRemote();
+      DATA = { markets: PMPull.mergeQuotes((DATA && DATA.markets) || [], remote) };
+    } catch {
+      if (!DATA) DATA = { markets: [] };
+    }
     const quotes = await PMPull.pullRange({
-      from,
-      to,
-      days: Math.round(Number($("pull-days").value) || 5),
-      category: $("pull-category").value,
-      minVolume: Number($("pull-volume").value) || 0,
-      existing: DATA.markets,
-    }, (message) => {
-      status.textContent = message;
-    });
+      ...params,
+      existing: (DATA && DATA.markets) || [],
+    }, applyPullReport);
+    if (!DATA) DATA = { markets: [] };
     DATA.markets = PMPull.mergeQuotes(DATA.markets, quotes);
     const keepFrom = $("from").value;
     const keepTo = $("to").value;
@@ -708,10 +925,18 @@ async function startPull() {
     status.textContent = quotes.length
       ? `完成，写入 ${quotes.length.toLocaleString("zh-CN")} 个市场。已有价格的已跳过。`
       : "完成，没有新的价格。";
+    setPullProgress({ done: 1, total: 1 });
   } catch (err) {
-    status.textContent = `补拉失败：${err.message}`;
+    try {
+      const remote = await PMPull.loadRemote();
+      DATA = { markets: PMPull.mergeQuotes((DATA && DATA.markets) || [], remote) };
+      render();
+    } catch {
+      // Keep the failure message even if reload fails.
+    }
+    status.textContent = `补拉失败：${err.message}。已写入的市场还在，再点开始补拉会跳过已有价格，从剩下的继续。`;
   } finally {
-    button.disabled = false;
+    setPullBusy(false);
   }
 }
 
@@ -728,6 +953,10 @@ function shiftMonths(iso, months) {
   return new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), Math.min(d, last))).toISOString().slice(0, 10);
 }
 
+function todayUtc() {
+  return new Date().toISOString().slice(0, 10);
+}
+
 function markQuick() {
   const end = latestDay();
   const from = $("from").value;
@@ -735,6 +964,16 @@ function markQuick() {
   for (const button of $("quick-dates").querySelectorAll("button")) {
     const months = Number(button.dataset.months);
     button.classList.toggle("on", Boolean(end) && to === end && from === shiftMonths(end, months));
+  }
+}
+
+function markPullQuick() {
+  const end = todayUtc();
+  const from = $("pull-from").value;
+  const to = $("pull-to").value;
+  for (const button of $("pull-quick-dates").querySelectorAll("button")) {
+    const months = Number(button.dataset.months);
+    button.classList.toggle("on", to === end && from === shiftMonths(end, months));
   }
 }
 
@@ -750,11 +989,15 @@ function syncStrategy() {
 }
 
 async function main() {
-  const resp = await fetch("quotes.json");
-  DATA = resp.ok ? await resp.json() : { markets: [] };
-  if (!DATA.markets) DATA.markets = [];
+  const remote = await PMPull.loadRemote();
+  DATA = { markets: remote };
   const stored = await PMPull.loadStored();
-  if (stored.length) DATA.markets = PMPull.mergeQuotes(DATA.markets, stored);
+  if (stored.length) {
+    const remoteIds = new Set(DATA.markets.map((market) => String(market.id)));
+    const missing = stored.filter((market) => !remoteIds.has(String(market.id)));
+    DATA.markets = PMPull.mergeQuotes(DATA.markets, stored);
+    if (missing.length) await PMPull.saveRemote(missing);
+  }
   setupDays();
   for (const id of ["from", "to", "days", "lo", "hi", "buy-days", "buy-lo", "buy-hi", "sell-mode", "sell-days", "sell-lo", "sell-hi", "profit-pct", "stake", "volume", "bankrolls", "fees"]) {
     $(id).addEventListener("input", () => {
@@ -786,6 +1029,28 @@ async function main() {
     });
   }
   $("pull-go").addEventListener("click", startPull);
+  $("pull-test").addEventListener("click", startTest);
+  for (const id of ["pull-from", "pull-to"]) {
+    $(id).addEventListener("input", markPullQuick);
+    $(id).addEventListener("change", markPullQuick);
+  }
+  for (const button of $("pull-quick-dates").querySelectorAll("button")) {
+    button.addEventListener("click", () => {
+      const end = todayUtc();
+      $("pull-to").value = end;
+      $("pull-from").value = shiftMonths(end, Number(button.dataset.months));
+      markPullQuick();
+    });
+  }
+  markPullQuick();
+  $("inventory-prev").addEventListener("click", () => {
+    inventoryPage -= 1;
+    renderInventory();
+  });
+  $("inventory-next").addEventListener("click", () => {
+    inventoryPage += 1;
+    renderInventory();
+  });
   for (const button of $("strategy-tabs").querySelectorAll("button")) {
     button.addEventListener("click", () => {
       strategy = button.dataset.strategy;

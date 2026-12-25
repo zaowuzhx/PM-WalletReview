@@ -1,2 +1,7 @@
 public/backtest/quotes.json
 public/backtest/quotes-*.json
+.env
+data/
+.wrangler/
+node_modules/
+

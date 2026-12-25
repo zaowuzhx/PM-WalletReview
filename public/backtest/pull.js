@@ -1,6 +1,6 @@
 const PMPull = (() => {
   const GAMMA = "https://gamma-api.polymarket.com/events";
-  const CLOB = "https://clob.polymarket.com/prices-history";
+  const HISTORY = "https://data-api.polymarket.com/v2/prices-history";
   const POLITICS = new Set(["elections", "tweets_mentions", "geopolitics", "other", "recurring"]);
   const DB_NAME = "pm-backtest-pull";
   const STORE = "markets";
@@ -89,7 +89,7 @@ const PMPull = (() => {
     return getJson(`${GAMMA}?${query}`);
   }
 
-  async function shardEvents(startMs, endMs, tag, depth) {
+  async function shardEvents(startMs, endMs, tag, depth, onBatch) {
     const events = [];
     let offset = 0;
     let overflow = false;
@@ -107,6 +107,7 @@ const PMPull = (() => {
       });
       if (!batch || !batch.length) break;
       events.push(...batch);
+      if (onBatch) onBatch(batch.length);
       if (batch.length < 50) break;
       offset += 50;
       if (offset > 2000) {
@@ -119,8 +120,8 @@ const PMPull = (() => {
       throw new Error("这一段市场太多，缩短日期再试");
     }
     const mid = startMs + (endMs - startMs) / 2;
-    const left = await shardEvents(startMs, mid, tag, depth + 1);
-    const right = await shardEvents(mid - 1000, endMs, tag, depth + 1);
+    const left = await shardEvents(startMs, mid, tag, depth + 1, onBatch);
+    const right = await shardEvents(mid - 1000, endMs, tag, depth + 1, onBatch);
     return left.concat(right);
   }
 
@@ -182,13 +183,26 @@ const PMPull = (() => {
 
   async function history(token, startTs, endTs) {
     const points = new Map();
-    let cursor = startTs;
-    while (cursor < endTs) {
-      const next = Math.min(cursor + 14 * 86400, endTs);
-      const body = await getJson(`${CLOB}?market=${token}&startTs=${cursor}&endTs=${next}&fidelity=60`);
-      for (const point of (body && body.history) || []) {
-        if (point.t == null || point.p == null) continue;
-        points.set(Number(point.t), Number(point.p));
+    let cursor = Math.floor(startTs);
+    const stop = Math.floor(endTs);
+    while (cursor < stop) {
+      const next = Math.min(cursor + 14 * 86400, stop);
+      let page = "";
+      for (;;) {
+        const query = new URLSearchParams({
+          token_id: String(token),
+          start: String(cursor),
+          end: String(next),
+        });
+        if (page) query.set("cursor", page);
+        const body = await getJson(`${HISTORY}?${query}`);
+        for (const point of (body && body.data) || []) {
+          if (point.timestamp == null || point.price == null) continue;
+          points.set(Number(point.timestamp), Number(point.price));
+        }
+        const nextPage = body && body.pagination && body.pagination.next_cursor;
+        if (!nextPage) break;
+        page = nextPage;
       }
       cursor = next;
     }
@@ -298,6 +312,140 @@ const PMPull = (() => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+    await saveRemote(quotes);
+  }
+
+  async function loadRemote() {
+    const markets = [];
+    let offset = 0;
+    let limit = 40;
+    let attempts = 0;
+    try {
+      for (;;) {
+        const resp = await fetch(`/api/quotes?offset=${offset}&limit=${limit}`);
+        if (!resp.ok) {
+          attempts += 1;
+          if (attempts <= 4) {
+            if (resp.status === 503 && limit > 5) limit = Math.max(5, Math.floor(limit / 2));
+            continue;
+          }
+          throw new Error("读取数据库失败");
+        }
+        attempts = 0;
+        const data = await resp.json();
+        const batch = Array.isArray(data.markets) ? data.markets : [];
+        markets.push(...batch);
+        if (data.done || batch.length < limit) break;
+        offset = Number.isFinite(data.nextOffset) ? data.nextOffset : offset + batch.length;
+        if (offset > 20000) break;
+      }
+      return markets;
+    } catch (error) {
+      if (markets.length) return markets;
+      const stored = await loadStored();
+      if (stored.length) return stored;
+      throw error;
+    }
+  }
+
+  let saveChain = Promise.resolve();
+
+  async function saveRemote(markets) {
+    if (!markets || !markets.length) return;
+    const run = saveChain.then(async () => {
+      let last;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          const resp = await fetch("/api/quotes", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ markets }),
+          });
+          if (resp.status === 429 || resp.status >= 500) {
+            last = new Error("写入数据库失败");
+            await sleep(500 * (attempt + 1));
+            continue;
+          }
+          if (!resp.ok) throw new Error("写入数据库失败");
+          return;
+        } catch (err) {
+          last = err;
+          await sleep(500 * (attempt + 1));
+        }
+      }
+      throw last || new Error("写入数据库失败");
+    });
+    saveChain = run.catch(() => {});
+    return run;
+  }
+
+  async function testPull(params, report) {
+    const days = Math.min(30, Math.max(1, Math.round(params.days) || 5));
+    const startMs = Date.parse(`${params.from}T00:00:00Z`);
+    const endMs = Date.parse(`${params.to}T00:00:00Z`) + 86400000;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      throw new Error("开始日不能晚于结束日");
+    }
+
+    report({ text: "正在检查数据库", indeterminate: true });
+    let healthOk = false;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const health = await fetch("/api/health");
+        if (health.ok) {
+          healthOk = true;
+          break;
+        }
+      } catch {
+        // Retry while the local server or database reconnects.
+      }
+      await sleep(500 * (attempt + 1));
+    }
+    if (!healthOk) throw new Error("数据库连不上");
+
+    report({ text: "正在试拉市场列表", indeterminate: true, listed: 0 });
+    const rows = [];
+    let offset = 0;
+    let listed = 0;
+    while (offset < 150 && rows.length < 1) {
+      const batch = await getEvents({
+        tag_slug: tagSlug(params.category),
+        limit: "50",
+        offset: String(offset),
+        order: "closedTime",
+        ascending: "false",
+        related_tags: "false",
+        closed: "true",
+        end_date_min: iso(startMs - 86400000),
+        end_date_max: iso(endMs + 86400000),
+      });
+      if (!batch || !batch.length) break;
+      listed += batch.length;
+      rows.push(...rowsFromEvents(batch, startMs, endMs).filter((row) => wanted(row, params.category, params.minVolume || 0, days)));
+      report({
+        text: `正在试拉市场列表，已看过 ${listed.toLocaleString("zh-CN")} 个事件`,
+        indeterminate: true,
+        listed,
+      });
+      if (batch.length < 50) break;
+      offset += 50;
+    }
+    if (!rows.length) throw new Error("这个区间没有符合条件的市场，换日期或放宽成交额再试");
+
+    const row = rows[0];
+    const token = row.tokens[0];
+    if (!token) throw new Error("找到市场了，但没有价格编号");
+    report({ text: `正在试拉「${row.question}」的价格`, done: 0, total: 1 });
+    const span = Math.min(days, 14);
+    const closedTs = Math.floor(row.closed / 1000);
+    const points = await history(token, closedTs - span * 86400 - 36 * 3600, closedTs + 6 * 3600);
+    if (!points.length) throw new Error("市场列表通了，但这个市场没有价格");
+    report({ text: `试拉完成，「${row.question}」拿到 ${points.length.toLocaleString("zh-CN")} 个价格点`, done: 1, total: 1 });
+    return {
+      question: row.question,
+      markets: rows.length,
+      points: points.length,
+    };
   }
 
   async function pullRange(params, report) {
@@ -307,19 +455,32 @@ const PMPull = (() => {
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
       throw new Error("开始日不能晚于结束日");
     }
-    report("正在从 Polymarket 拉市场列表");
-    const events = await shardEvents(startMs - 86400000, endMs + 86400000, tagSlug(params.category), 0);
+    report({ text: "正在从 Polymarket 拉市场列表", indeterminate: true, listed: 0 });
+    let listed = 0;
+    const events = await shardEvents(startMs - 86400000, endMs + 86400000, tagSlug(params.category), 0, (count) => {
+      listed += count;
+      report({
+        text: `正在拉市场列表，已拿到 ${listed.toLocaleString("zh-CN")} 个事件`,
+        indeterminate: true,
+        listed,
+      });
+    });
     const rows = rowsFromEvents(events, startMs, endMs).filter((row) => wanted(row, params.category, params.minVolume || 0, days));
     const existing = new Map((params.existing || []).map((market) => [String(market.id), market]));
     const todo = rows.filter((row) => !covered(existing.get(row.id), days));
-    report(`市场 ${rows.length.toLocaleString("zh-CN")} 个，已有价格 ${rows.length - todo.length} 个，准备拉 ${todo.length.toLocaleString("zh-CN")} 个`);
+    report({
+      text: `市场 ${rows.length.toLocaleString("zh-CN")} 个，已有价格 ${rows.length - todo.length} 个，准备拉 ${todo.length.toLocaleString("zh-CN")} 个`,
+      done: 0,
+      total: Math.max(todo.length, 1),
+    });
     const fresh = [];
-    let done = 0;
+    let started = 0;
+    let finished = 0;
     const workers = Array.from({ length: Math.min(4, Math.max(todo.length, 1)) }, async () => {
       for (;;) {
-        const index = done;
+        const index = started;
         if (index >= todo.length) return;
-        done += 1;
+        started += 1;
         const row = todo[index];
         const span = Math.min(days, 14);
         const closedTs = Math.floor(row.closed / 1000);
@@ -339,14 +500,17 @@ const PMPull = (() => {
           fresh.push(quote);
           await saveQuotes([quote]);
         }
-        if (done % 5 === 0 || done === todo.length) {
-          report(`价格 ${done}/${todo.length}，已写入 ${fresh.length}`);
-        }
+        finished += 1;
+        report({
+          text: `价格 ${finished}/${todo.length}，已写入 ${fresh.length}。刚处理「${row.question}」`,
+          done: finished,
+          total: todo.length,
+        });
       }
     });
     if (todo.length) await Promise.all(workers);
     return fresh;
   }
 
-  return { pullRange, loadStored, mergeQuotes };
+  return { pullRange, testPull, loadStored, loadRemote, saveRemote, mergeQuotes };
 })();
