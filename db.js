@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { buildMarketPageQuery, buildPriceQuery } from "./lib/quotes-query.js";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 
@@ -141,20 +140,17 @@ export async function loadMarkets() {
   return [...byId.values()];
 }
 
-export async function loadMarketsPage(query) {
-  const page = typeof query === "object" && query ? query : { offset: 0, limit: 40 };
+export async function loadMarketsPage(offset, limit) {
   return withDb(async (db) => {
-  const marketQuery = buildMarketPageQuery({
-    offset: page.offset || 0,
-    limit: page.limit || 40,
-    fromTs: page.fromTs,
-    toTs: page.toTs,
-    categories: page.categories,
-    minVolume: page.minVolume,
-    afterTs: page.afterTs,
-    afterId: page.afterId,
-  });
-  const markets = await db.query(marketQuery.sql, marketQuery.params);
+  const markets = await db.query(
+    `
+      select id, question, url, event_title, category, volume, closed_ts, fee_rate
+      from pm_wallet_review_market
+      order by closed_ts, id
+      limit $1 offset $2
+    `,
+    [limit, offset]
+  );
   const ids = markets.rows.map((row) => row.id);
   if (!ids.length) return [];
   const outcomes = await db.query(
@@ -166,8 +162,15 @@ export async function loadMarketsPage(query) {
     `,
     [ids]
   );
-  const priceQuery = buildPriceQuery(ids, page.days);
-  const prices = await db.query(priceQuery.sql, priceQuery.params);
+  const prices = await db.query(
+    `
+      select market_id, outcome_name, days_before, tick_ts, price
+      from pm_wallet_review_price
+      where market_id = any($1::text[])
+      order by market_id, outcome_name, days_before, tick_ts
+    `,
+    [ids]
+  );
 
   const byId = new Map();
   for (const row of markets.rows) {

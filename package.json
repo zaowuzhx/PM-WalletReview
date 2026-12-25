@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/metrics.test.js test/slippage.test.js test/monitor.test.js test/quotes.test.js"
+    "test": "node --test test/metrics.test.js test/slippage.test.js test/monitor.test.js"
   },
   "dependencies": {
     "pg": "^8.23.1"

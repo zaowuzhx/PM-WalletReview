@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadEnv, loadMarketsPage, ping, saveMarkets, withDb } from "./db.js";
-import { parseQuoteQuery } from "./lib/quotes-query.js";
 import { createPgMonitorStore, monitorStoreError } from "./lib/monitor-pg-store.js";
 import { createMonitorService } from "./lib/monitor-service.js";
 
@@ -132,17 +131,15 @@ async function handleMonitor(req, res, url) {
 async function handleQuotes(req, res, url) {
   try {
     if (req.method === "GET") {
-      const query = parseQuoteQuery(url.searchParams);
-      const markets = await loadMarketsPage(query);
-      const last = markets[markets.length - 1];
+      const offset = Math.max(0, Math.floor(Number(url.searchParams.get("offset")) || 0));
+      const limit = Math.min(40, Math.max(1, Math.floor(Number(url.searchParams.get("limit")) || 40)));
+      const markets = await loadMarketsPage(offset, limit);
       send(res, 200, JSON.stringify({
         markets,
-        offset: query.offset,
-        limit: query.limit,
-        nextOffset: query.offset + markets.length,
-        nextAfterTs: last ? last.t : null,
-        nextAfterId: last ? last.id : null,
-        done: markets.length < query.limit,
+        offset,
+        limit,
+        nextOffset: offset + markets.length,
+        done: markets.length < limit,
       }), "application/json; charset=utf-8");
       return;
     }

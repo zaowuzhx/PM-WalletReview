@@ -1,7 +1,6 @@
 import { createMonitorService } from "./lib/monitor-service.js";
 import { createPgMonitorStore, monitorStoreError } from "./lib/monitor-pg-store.js";
 import { loadMarketsPage, pingDb, saveMarkets, withClient } from "./lib/worker-db.js";
-import { parseQuoteQuery } from "./lib/quotes-query.js";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -37,17 +36,15 @@ async function handleQuotes(request, env) {
   try {
     if (request.method === "GET") {
       const url = new URL(request.url);
-      const query = parseQuoteQuery(url.searchParams);
-      const markets = await loadMarketsPage(connectionString, query);
-      const last = markets[markets.length - 1];
+      const offset = Math.max(0, Math.floor(Number(url.searchParams.get("offset")) || 0));
+      const limit = Math.min(40, Math.max(1, Math.floor(Number(url.searchParams.get("limit")) || 40)));
+      const markets = await loadMarketsPage(connectionString, offset, limit);
       return json({
         markets,
-        offset: query.offset,
-        limit: query.limit,
-        nextOffset: query.offset + markets.length,
-        nextAfterTs: last ? last.t : null,
-        nextAfterId: last ? last.id : null,
-        done: markets.length < query.limit,
+        offset,
+        limit,
+        nextOffset: offset + markets.length,
+        done: markets.length < limit,
       });
     }
     if (request.method === "POST") {
