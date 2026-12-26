@@ -334,6 +334,233 @@ function capitalUse(trades, fromIso, toIso) {
   };
 }
 
+function capitalSeries(trades, fromIso, toIso) {
+  if (!trades.length || !fromIso || !toIso) return null;
+  const fromMs = Date.parse(`${fromIso}T00:00:00Z`);
+  const toMs = Date.parse(`${toIso}T00:00:00Z`) + 86400000;
+  if (!(toMs > fromMs)) return null;
+
+  const events = [];
+  for (const row of trades) {
+    const cost = row.stake + (row.entryFee || 0);
+    const entry = row.entry * 1000;
+    const exit = row.exitAt * 1000;
+    if (!(exit > entry) || !(cost > 0)) continue;
+    events.push({ t: entry, d: cost });
+    events.push({ t: exit, d: -cost });
+  }
+  events.sort((a, b) => a.t - b.t || a.d - b.d);
+
+  let open = 0;
+  let i = 0;
+  while (i < events.length && events[i].t <= fromMs) {
+    open += events[i].d;
+    i += 1;
+  }
+  const points = [{ t: fromMs, v: Math.max(0, open) }];
+  let peak = points[0].v;
+  while (i < events.length && events[i].t < toMs) {
+    const t = events[i].t;
+    while (i < events.length && events[i].t === t) {
+      open += events[i].d;
+      i += 1;
+    }
+    const v = Math.max(0, open);
+    if (v > peak) peak = v;
+    if (points[points.length - 1].t === t) points[points.length - 1].v = v;
+    else points.push({ t, v });
+  }
+  if (points[points.length - 1].t !== toMs) {
+    points.push({ t: toMs, v: points[points.length - 1].v });
+  }
+  return { points, peak, fromMs, toMs };
+}
+
+function utcStamp(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+
+function niceMax(n) {
+  if (!(n > 0)) return 1;
+  const exp = 10 ** Math.floor(Math.log10(n));
+  const m = n / exp;
+  const step = m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10;
+  return step * exp;
+}
+
+function occupancyAt(points, t) {
+  let v = points[0].v;
+  for (let i = 1; i < points.length; i += 1) {
+    if (points[i].t > t) break;
+    v = points[i].v;
+  }
+  return v;
+}
+
+const CAPITAL_COLORS = ["#1f4d3a", "#9d2c2c", "#3d5a80", "#8a5a12", "#5c4d7a"];
+
+let capitalChartState = null;
+
+function renderCapitalChart(books) {
+  const wrap = $("capital-chart");
+  const scope = $("capital-chart-scope");
+  if (!wrap || !scope) return;
+  scope.textContent = "横轴是结算日区间，含首尾，按 UTC。纵轴是按起始资金实际做成的单，当时还没平仓的买入金额加买入手续费。每条实线对应一个起始资金，虚线是该起始资金的月平均资金占用。";
+  wrap.replaceChildren();
+  capitalChartState = null;
+  if (!books) {
+    const empty = document.createElement("p");
+    empty.className = "capital-chart-empty";
+    empty.textContent = "当前筛选下没有占用资金。";
+    wrap.appendChild(empty);
+    return;
+  }
+  if (!books.length) {
+    const empty = document.createElement("p");
+    empty.className = "capital-chart-empty";
+    empty.textContent = "请填写起始资金。";
+    wrap.appendChild(empty);
+    return;
+  }
+  const usable = books.filter((book) => book.series && book.series.points.length);
+  if (!usable.length) {
+    const empty = document.createElement("p");
+    empty.className = "capital-chart-empty";
+    empty.textContent = "当前筛选下没有占用资金。";
+    wrap.appendChild(empty);
+    return;
+  }
+
+  const series = usable[0].series;
+  const width = 960;
+  const height = 280;
+  const pad = { l: 64, r: 16, t: 16, b: 36 };
+  const plotW = width - pad.l - pad.r;
+  const plotH = height - pad.t - pad.b;
+  const peak = Math.max(...usable.map((book) => Math.max(book.series.peak, book.monthlyAvg || 0)), 1);
+  const yMax = niceMax(peak);
+  const xOf = (t) => pad.l + ((t - series.fromMs) / (series.toMs - series.fromMs)) * plotW;
+  const yOf = (v) => pad.t + (1 - v / yMax) * plotH;
+
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "占用资金曲线");
+
+  const yTicks = 4;
+  for (let i = 0; i <= yTicks; i += 1) {
+    const value = (yMax * i) / yTicks;
+    const y = yOf(value);
+    const grid = document.createElementNS(ns, "line");
+    grid.setAttribute("x1", String(pad.l));
+    grid.setAttribute("x2", String(width - pad.r));
+    grid.setAttribute("y1", String(y));
+    grid.setAttribute("y2", String(y));
+    grid.setAttribute("stroke", "#e3ddd2");
+    svg.appendChild(grid);
+    const label = document.createElementNS(ns, "text");
+    label.setAttribute("x", String(pad.l - 8));
+    label.setAttribute("y", String(y + 4));
+    label.setAttribute("text-anchor", "end");
+    label.setAttribute("fill", "#6b645b");
+    label.setAttribute("font-size", "11");
+    label.textContent = dollars(value);
+    svg.appendChild(label);
+  }
+
+  const xTicks = 3;
+  for (let i = 0; i <= xTicks; i += 1) {
+    const t = series.fromMs + ((series.toMs - series.fromMs) * i) / xTicks;
+    const x = xOf(t);
+    const label = document.createElementNS(ns, "text");
+    label.setAttribute("x", String(x));
+    label.setAttribute("y", String(height - 12));
+    label.setAttribute("text-anchor", i === 0 ? "start" : i === xTicks ? "end" : "middle");
+    label.setAttribute("fill", "#6b645b");
+    label.setAttribute("font-size", "11");
+    label.textContent = new Date(Math.min(t, series.toMs - 1)).toISOString().slice(0, 10);
+    svg.appendChild(label);
+  }
+
+  for (const book of usable) {
+    if (!(book.monthlyAvg > 0)) continue;
+    const avg = document.createElementNS(ns, "line");
+    avg.setAttribute("x1", String(pad.l));
+    avg.setAttribute("x2", String(width - pad.r));
+    avg.setAttribute("y1", String(yOf(book.monthlyAvg)));
+    avg.setAttribute("y2", String(yOf(book.monthlyAvg)));
+    avg.setAttribute("stroke", book.color);
+    avg.setAttribute("stroke-dasharray", "5 4");
+    avg.setAttribute("opacity", "0.7");
+    svg.appendChild(avg);
+  }
+
+  for (const book of usable) {
+    const points = book.series.points;
+    let line = `M ${xOf(points[0].t)} ${yOf(points[0].v)}`;
+    for (let i = 1; i < points.length; i += 1) {
+      const cur = points[i];
+      line += ` H ${xOf(cur.t)} V ${yOf(cur.v)}`;
+    }
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", line);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", book.color);
+    path.setAttribute("stroke-width", "2");
+    svg.appendChild(path);
+  }
+
+  const hover = document.createElementNS(ns, "line");
+  hover.setAttribute("y1", String(pad.t));
+  hover.setAttribute("y2", String(pad.t + plotH));
+  hover.setAttribute("stroke", "#1f4d3a");
+  hover.setAttribute("stroke-dasharray", "3 3");
+  hover.setAttribute("visibility", "hidden");
+  svg.appendChild(hover);
+
+  wrap.appendChild(svg);
+
+  const legend = document.createElement("p");
+  legend.className = "capital-legend";
+  legend.innerHTML = usable.map((book) => {
+    const name = Math.round(book.bankroll).toLocaleString("zh-CN");
+    return `<span><i style="border-top-color:${book.color}"></i>起始资金 ${name}</span>${book.monthlyAvg > 0 ? `<span class="avg"><i style="border-top-color:${book.color}"></i>${name} 月平均</span>` : ""}`;
+  }).join("");
+  wrap.appendChild(legend);
+
+  const tip = document.createElement("div");
+  tip.className = "capital-tip";
+  tip.hidden = true;
+  wrap.appendChild(tip);
+
+  const showAt = (clientX) => {
+    const box = svg.getBoundingClientRect();
+    if (!(box.width > 0)) return;
+    const x = ((clientX - box.left) / box.width) * width;
+    const clamped = Math.min(width - pad.r, Math.max(pad.l, x));
+    const t = series.fromMs + ((clamped - pad.l) / plotW) * (series.toMs - series.fromMs);
+    hover.setAttribute("x1", String(clamped));
+    hover.setAttribute("x2", String(clamped));
+    hover.setAttribute("visibility", "visible");
+    tip.hidden = false;
+    tip.innerHTML = `${utcStamp(t)} UTC${usable.map((book) => `<b>起始资金 ${Math.round(book.bankroll).toLocaleString("zh-CN")}：${dollars(occupancyAt(book.series.points, t))} 美元</b>`).join("")}`;
+    const wrapBox = wrap.getBoundingClientRect();
+    const left = Math.min(wrapBox.width - 220, Math.max(8, clientX - wrapBox.left + 12));
+    tip.style.left = `${left}px`;
+    tip.style.top = "12px";
+  };
+  const hide = () => {
+    hover.setAttribute("visibility", "hidden");
+    tip.hidden = true;
+  };
+  svg.addEventListener("mousemove", (ev) => showAt(ev.clientX));
+  svg.addEventListener("mouseleave", hide);
+  capitalChartState = { books: usable };
+}
+
 function peakOpen(trades) {
   const events = [];
   for (const row of trades) {
@@ -433,6 +660,7 @@ function render() {
   const selected = selectTrades();
   if (selected.error) {
     $("note").textContent = selected.error;
+    renderCapitalChart(null);
     return;
   }
   const { trades, covered, day, soldCount } = selected;
@@ -473,13 +701,22 @@ function render() {
       return el;
     })
   );
-
   const bankrolls = parseBankrolls($("bankrolls").value);
+  const books = bankrolls.map((b, i) => {
+    const s = simulate(trades, b);
+    const book = capitalUse(s.takenRows, $("from").value, $("to").value);
+    return {
+      bankroll: b,
+      sim: s,
+      book,
+      series: capitalSeries(s.takenRows, $("from").value, $("to").value),
+      monthlyAvg: book ? book.monthlyAvg : 0,
+      color: CAPITAL_COLORS[i % CAPITAL_COLORS.length],
+    };
+  });
   fillTable(
     $("bankroll-table"),
-    bankrolls.map((b) => {
-      const s = simulate(trades, b);
-      const book = capitalUse(s.takenRows, $("from").value, $("to").value);
+    books.map(({ bankroll: b, sim: s, book }) => {
       const bookYield = book && book.monthlyAvg ? s.profit / book.monthlyAvg : null;
       const bookOccupiedYield = b ? s.profit / b : null;
       return [
@@ -498,6 +735,7 @@ function render() {
       ];
     })
   );
+  renderCapitalChart(books);
 
   const byCat = new Map();
   const byMonth = new Map();

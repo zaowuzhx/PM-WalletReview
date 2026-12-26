@@ -18,7 +18,7 @@ body {
   font: 15px/1.45 "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
-.pages, .top, .tabs, .controls, .note, .section-title, .scope, .stats, .panel, .split {
+.pages, .top, .tabs, .controls, .note, .section-title, .scope, .stats, .panel, .split, .capital-chart {
   width: min(1120px, calc(100% - 32px));
   margin-left: auto;
   margin-right: auto;
@@ -502,6 +502,69 @@ th {
 }
 
 .inventory [hidden] { display: none !important; }
+
+.capital-chart-wrap {
+  position: relative;
+  min-height: 240px;
+}
+
+.capital-chart-wrap svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.capital-chart-empty {
+  margin: 28px 0 12px;
+  color: var(--muted);
+}
+
+.capital-tip {
+  position: absolute;
+  z-index: 2;
+  min-width: 148px;
+  padding: 8px 10px;
+  color: var(--ink);
+  background: #fffdf9;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  pointer-events: none;
+  box-shadow: 0 8px 20px rgba(28, 25, 21, 0.08);
+}
+
+.capital-tip b {
+  display: block;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.capital-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.capital-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.capital-legend i {
+  display: inline-block;
+  width: 16px;
+  height: 0;
+  border-top: 2px solid var(--accent);
+}
+
+.capital-legend .avg i {
+  border-top-style: dashed;
+}
 
 @media (max-width: 900px) {
   .inventory-split { grid-template-columns: 1fr; }
