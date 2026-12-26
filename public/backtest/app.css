@@ -549,10 +549,21 @@ th {
   font-size: 12px;
 }
 
-.capital-legend span {
+.capital-legend button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  padding: 0;
+  color: inherit;
+  background: none;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+}
+
+.capital-legend button.off {
+  opacity: 0.4;
+  text-decoration: line-through;
 }
 
 .capital-legend i {

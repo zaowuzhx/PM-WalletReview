@@ -400,14 +400,23 @@ function occupancyAt(points, t) {
 }
 
 const CAPITAL_COLORS = ["#1f4d3a", "#9d2c2c", "#3d5a80", "#8a5a12", "#5c4d7a"];
+const capitalHidden = new Set();
 
 let capitalChartState = null;
+
+function capitalSeriesKey(bankroll, kind) {
+  return `${kind}:${bankroll}`;
+}
+
+function capitalSeriesHidden(bankroll, kind) {
+  return capitalHidden.has(capitalSeriesKey(bankroll, kind));
+}
 
 function renderCapitalChart(books) {
   const wrap = $("capital-chart");
   const scope = $("capital-chart-scope");
   if (!wrap || !scope) return;
-  scope.textContent = "横轴是结算日区间，含首尾，按 UTC。纵轴是按起始资金实际做成的单，当时还没平仓的买入金额加买入手续费。每条实线对应一个起始资金，虚线是该起始资金的月平均资金占用。";
+  scope.textContent = "横轴是结算日区间，含首尾，按 UTC。纵轴是按起始资金实际做成的单，当时还没平仓的买入金额加买入手续费。每条实线对应一个起始资金，虚线是该起始资金的月平均资金占用。点图例可以显示或隐藏对应曲线。";
   wrap.replaceChildren();
   capitalChartState = null;
   if (!books) {
@@ -439,7 +448,13 @@ function renderCapitalChart(books) {
   const pad = { l: 64, r: 16, t: 16, b: 36 };
   const plotW = width - pad.l - pad.r;
   const plotH = height - pad.t - pad.b;
-  const peak = Math.max(...usable.map((book) => Math.max(book.series.peak, book.monthlyAvg || 0)), 1);
+  const visiblePeak = usable.flatMap((book) => {
+    const values = [];
+    if (!capitalSeriesHidden(book.bankroll, "occ")) values.push(book.series.peak);
+    if (book.monthlyAvg > 0 && !capitalSeriesHidden(book.bankroll, "avg")) values.push(book.monthlyAvg);
+    return values;
+  });
+  const peak = Math.max(...(visiblePeak.length ? visiblePeak : usable.map((book) => Math.max(book.series.peak, book.monthlyAvg || 0))), 1);
   const yMax = niceMax(peak);
   const xOf = (t) => pad.l + ((t - series.fromMs) / (series.toMs - series.fromMs)) * plotW;
   const yOf = (v) => pad.t + (1 - v / yMax) * plotH;
@@ -486,7 +501,7 @@ function renderCapitalChart(books) {
   }
 
   for (const book of usable) {
-    if (!(book.monthlyAvg > 0)) continue;
+    if (!(book.monthlyAvg > 0) || capitalSeriesHidden(book.bankroll, "avg")) continue;
     const avg = document.createElementNS(ns, "line");
     avg.setAttribute("x1", String(pad.l));
     avg.setAttribute("x2", String(width - pad.r));
@@ -499,6 +514,7 @@ function renderCapitalChart(books) {
   }
 
   for (const book of usable) {
+    if (capitalSeriesHidden(book.bankroll, "occ")) continue;
     const points = book.series.points;
     let line = `M ${xOf(points[0].t)} ${yOf(points[0].v)}`;
     for (let i = 1; i < points.length; i += 1) {
@@ -525,10 +541,35 @@ function renderCapitalChart(books) {
 
   const legend = document.createElement("p");
   legend.className = "capital-legend";
-  legend.innerHTML = usable.map((book) => {
+  for (const book of usable) {
     const name = Math.round(book.bankroll).toLocaleString("zh-CN");
-    return `<span><i style="border-top-color:${book.color}"></i>起始资金 ${name}</span>${book.monthlyAvg > 0 ? `<span class="avg"><i style="border-top-color:${book.color}"></i>${name} 月平均</span>` : ""}`;
-  }).join("");
+    const occ = document.createElement("button");
+    occ.type = "button";
+    occ.className = capitalSeriesHidden(book.bankroll, "occ") ? "off" : "";
+    occ.setAttribute("aria-pressed", capitalSeriesHidden(book.bankroll, "occ") ? "false" : "true");
+    occ.innerHTML = `<i style="border-top-color:${book.color}"></i>起始资金 ${name}`;
+    occ.addEventListener("click", () => {
+      const key = capitalSeriesKey(book.bankroll, "occ");
+      if (capitalHidden.has(key)) capitalHidden.delete(key);
+      else capitalHidden.add(key);
+      renderCapitalChart(usable);
+    });
+    legend.appendChild(occ);
+    if (book.monthlyAvg > 0) {
+      const avg = document.createElement("button");
+      avg.type = "button";
+      avg.className = capitalSeriesHidden(book.bankroll, "avg") ? "avg off" : "avg";
+      avg.setAttribute("aria-pressed", capitalSeriesHidden(book.bankroll, "avg") ? "false" : "true");
+      avg.innerHTML = `<i style="border-top-color:${book.color}"></i>${name} 月平均`;
+      avg.addEventListener("click", () => {
+        const key = capitalSeriesKey(book.bankroll, "avg");
+        if (capitalHidden.has(key)) capitalHidden.delete(key);
+        else capitalHidden.add(key);
+        renderCapitalChart(usable);
+      });
+      legend.appendChild(avg);
+    }
+  }
   wrap.appendChild(legend);
 
   const tip = document.createElement("div");
@@ -546,7 +587,8 @@ function renderCapitalChart(books) {
     hover.setAttribute("x2", String(clamped));
     hover.setAttribute("visibility", "visible");
     tip.hidden = false;
-    tip.innerHTML = `${utcStamp(t)} UTC${usable.map((book) => `<b>起始资金 ${Math.round(book.bankroll).toLocaleString("zh-CN")}：${dollars(occupancyAt(book.series.points, t))} 美元</b>`).join("")}`;
+    const shown = usable.filter((book) => !capitalSeriesHidden(book.bankroll, "occ"));
+    tip.innerHTML = `${utcStamp(t)} UTC${shown.map((book) => `<b>起始资金 ${Math.round(book.bankroll).toLocaleString("zh-CN")}：${dollars(occupancyAt(book.series.points, t))} 美元</b>`).join("")}`;
     const wrapBox = wrap.getBoundingClientRect();
     const left = Math.min(wrapBox.width - 220, Math.max(8, clientX - wrapBox.left + 12));
     tip.style.left = `${left}px`;
