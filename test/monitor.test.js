@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import { matchMarket, normalizeTaskInput } from "../lib/monitor-scan.js";
 import { positionFromRow, resultFromRows, taskFromRow } from "../lib/monitor-pg-store.js";
 import {
+  markPosition,
+  markPositions,
   mergePosition,
   payoutForOutcome,
+  quoteFromMarket,
   settlePosition,
   summarizePositions,
 } from "../lib/monitor-positions.js";
@@ -126,6 +129,77 @@ test("settlement pays the winning token and records the loss on the other", () =
   assert.equal(summary.profit, 3.33);
   assert.equal(summary.loss, 12);
   assert.equal(summary.net, -8.67);
+});
+
+test("open positions mark current price, pnl and settlement date", () => {
+  const position = mergePosition(null, {
+    marketId: "1",
+    outcome: "Yes",
+    amount: 30,
+    entryPrice: 0.9,
+    tokenId: "yes-token",
+  }, now);
+  const quote = quoteFromMarket({
+    endDate: "2026-12-28T12:00:00Z",
+    outcomes: '["Yes","No"]',
+    outcomePrices: '["0.95","0.05"]',
+    clobTokenIds: '["yes-token","no-token"]',
+  }, position);
+  assert.equal(quote.currentPrice, 0.95);
+  assert.equal(quote.endAt, Date.parse("2026-12-28T12:00:00Z"));
+  const marked = markPosition(position, quote);
+  assert.equal(marked.currentPrice, 0.95);
+  assert.equal(marked.markPnl, 1.67);
+  assert.equal(marked.endAt, Date.parse("2026-12-28T12:00:00Z"));
+});
+
+test("scan quotes fill in when the live market is missing", () => {
+  const position = mergePosition(null, {
+    marketId: "1",
+    outcome: "Yes",
+    amount: 30,
+    entryPrice: 0.9,
+  }, now);
+  const [marked] = markPositions(
+    [position],
+    new Map(),
+    {
+      matches: [{
+        id: "1",
+        endAt: Date.parse("2026-12-28T00:00:00Z"),
+        outcomes: [{ name: "Yes", price: 0.88 }],
+      }],
+    }
+  );
+  assert.equal(marked.currentPrice, 0.88);
+  assert.equal(marked.markPnl, -0.67);
+  assert.equal(marked.endAt, Date.parse("2026-12-28T00:00:00Z"));
+});
+
+test("live quotes beat the last scan when both are present", () => {
+  const position = mergePosition(null, {
+    marketId: "1",
+    outcome: "Yes",
+    amount: 30,
+    entryPrice: 0.9,
+  }, now);
+  const [marked] = markPositions(
+    [position],
+    new Map([["1", {
+      endDate: "2026-12-29T00:00:00Z",
+      outcomes: '["Yes","No"]',
+      outcomePrices: '["0.91","0.09"]',
+    }]]),
+    {
+      matches: [{
+        id: "1",
+        endAt: Date.parse("2026-12-28T00:00:00Z"),
+        outcomes: [{ name: "Yes", price: 0.88 }],
+      }],
+    }
+  );
+  assert.equal(marked.currentPrice, 0.91);
+  assert.equal(marked.endAt, Date.parse("2026-12-29T00:00:00Z"));
 });
 
 test("unresolved and zero prices do not settle", () => {

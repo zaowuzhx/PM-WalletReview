@@ -245,6 +245,7 @@ button.danger.solid {
 .task {
   margin-top: 14px;
   padding-top: 14px;
+  overflow-x: auto;
   border-top: 1px solid var(--line);
 }
 
@@ -288,8 +289,23 @@ th, td {
   vertical-align: top;
 }
 
-.task table td:nth-child(2) {
+.task table.matches td:nth-child(2) {
   min-width: 420px;
+}
+
+.task table.holds {
+  min-width: 920px;
+}
+
+.task table.holds th,
+.task table.holds td {
+  white-space: nowrap;
+}
+
+.task table.holds td:first-child {
+  white-space: normal;
+  min-width: 180px;
+  max-width: 240px;
 }
 
 th { color: var(--muted); font-weight: 600; }
@@ -397,7 +413,7 @@ tr.has-hold { background: #fff8ee; }
   .topbar .brand { position: static; margin-right: 12px; }
   .task-head { flex-direction: column; }
   .add-form { flex-wrap: wrap; }
-  .task table td:nth-child(2) { min-width: 0; }
+  .task table.matches td:nth-child(2) { min-width: 0; }
 }
 
 @media (max-width: 560px) {

@@ -42,6 +42,33 @@ function hours(value) {
   return `${(value / 24).toFixed(1)} 天`;
 }
 
+function day(ts) {
+  if (!ts) return "—";
+  return new Date(ts).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" });
+}
+
+function remain(endAt, settled) {
+  if (settled) return "已结算";
+  if (!endAt) return "—";
+  const ms = endAt - Date.now();
+  if (ms <= 0) return "已到期";
+  const totalMinutes = Math.floor(ms / 60000);
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hoursLeft = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return `${days}d${hoursLeft}h`;
+  if (hoursLeft > 0) return `${hoursLeft}h${minutes}m`;
+  return `${minutes}m`;
+}
+
+function shownPrice(value) {
+  return value == null || !Number.isFinite(Number(value)) ? "—" : price(value);
+}
+
+function shownPnl(value) {
+  return value == null || !Number.isFinite(Number(value)) ? "—" : `${cash(value)} 美元`;
+}
+
 function categoryLabel(id) {
   return CATEGORIES.find((item) => item[0] === id)?.[1] || id;
 }
@@ -156,7 +183,7 @@ function renderMatches(task, result) {
     </tr>`;
   }).join("");
   return `<p class="meta">扫描于 ${when(result.ranAt)}，检查 ${money(result.scanned)} 个市场，命中 ${money(result.matches.length)} 个。</p>
-    <table>
+    <table class="matches">
       <thead><tr><th>市场</th><th>落入区间的价格</th><th class="num">剩余</th><th class="num">成交额</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
@@ -182,22 +209,26 @@ function renderPositions(task) {
   const positions = task.positions || [];
   if (!positions.length) return `<p class="empty">还没有加仓记录。扫到市场后，可在对应代币旁记下加仓金额。</p>`;
   const rows = positions.map((item) => {
-    const status = item.status === "settled"
+    const settled = item.status === "settled";
+    const status = settled
       ? (item.pnl > 0 ? "结算后赚了" : item.pnl < 0 ? "结算后亏了" : "结算后持平")
       : "未结算";
-    const pnl = item.status === "settled" ? `${cash(item.pnl)} 美元` : "—";
+    const pnl = item.markPnl ?? (settled ? item.pnl : null);
     return `<tr>
       <td><a class="market" href="${escapeHtml(item.url || "#")}" target="_blank" rel="noopener">${escapeHtml(item.question || item.marketId)}</a><div class="meta">${escapeHtml(item.eventTitle || "")}</div></td>
       <td>${escapeHtml(item.outcome)}</td>
       <td class="num">${cash(item.amount).replace("+", "")}</td>
       <td class="num">${price(item.entryPrice)}</td>
+      <td class="num">${shownPrice(item.currentPrice)}</td>
+      <td class="num ${pnl > 0 ? "up" : pnl < 0 ? "down" : ""}">${shownPnl(pnl)}</td>
+      <td>${day(item.endAt)}</td>
+      <td class="num">${remain(item.endAt, settled)}</td>
       <td>${status}</td>
-      <td class="num ${item.pnl > 0 ? "up" : item.pnl < 0 ? "down" : ""}">${pnl}</td>
       <td><button type="button" class="danger tiny" data-drop="${task.id}" data-position="${item.id}">删除</button></td>
     </tr>`;
   }).join("");
-  return `<table>
-    <thead><tr><th>市场</th><th>代币</th><th class="num">加仓</th><th class="num">买入价</th><th>状态</th><th class="num">盈亏</th><th></th></tr></thead>
+  return `<table class="holds">
+    <thead><tr><th>市场</th><th>代币</th><th class="num">加仓</th><th class="num">买入价</th><th class="num">当前价</th><th class="num">目前盈亏</th><th>结算日期</th><th class="num">距结算</th><th>状态</th><th></th></tr></thead>
     <tbody>${rows}</tbody>
   </table>`;
 }
@@ -235,7 +266,7 @@ function renderTasks(tasks) {
       ${renderPnl(task)}
       ${renderMatches(task, task.result)}
       <h4>加仓与结算</h4>
-      <p class="meta">按你记下的买入价和金额，结算后赢的代币按兑付价计算。累计只统计已结算的单子，不含手续费。</p>
+      <p class="meta">按你记下的买入价和金额。未结算的目前盈亏按当前价格估算，结算后赢的代币按兑付价计算。累计只统计已结算的单子，不含手续费。</p>
       ${renderPositions(task)}
     </article>
   `).join("");
