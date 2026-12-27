@@ -334,6 +334,14 @@ a.market:hover { text-decoration: underline; }
   font-size: 14px;
 }
 
+.holds-head {
+  margin-top: 16px;
+}
+
+.holds-head h4 {
+  margin: 0;
+}
+
 .pnl {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

@@ -265,7 +265,10 @@ function renderTasks(tasks) {
       </div>
       ${renderPnl(task)}
       ${renderMatches(task, task.result)}
-      <h4>加仓与结算</h4>
+      <div class="section-head holds-head">
+        <h4>加仓与结算</h4>
+        <button type="button" class="ghost tiny" data-refresh-holds="${task.id}">刷新</button>
+      </div>
       <p class="meta">按你记下的买入价和金额。未结算的目前盈亏按当前价格估算，结算后赢的代币按兑付价计算。累计只统计已结算的单子，不含手续费。</p>
       ${renderPositions(task)}
     </article>
@@ -402,6 +405,13 @@ $("task-list").addEventListener("click", async (event) => {
     } else if (button.dataset.settle) {
       $("list-status").textContent = "正在核对结算…";
       await api(`/api/monitor/tasks/${button.dataset.settle}/settle`, { method: "POST" });
+    } else if (button.dataset.refreshHolds) {
+      button.disabled = true;
+      $("list-status").textContent = "正在刷新加仓与结算…";
+      await api(`/api/monitor/tasks/${button.dataset.refreshHolds}/settle`, { method: "POST" });
+      await loadTasks();
+      $("list-status").textContent = "已刷新加仓与结算的最新数据。";
+      return;
     } else if (button.dataset.edit) {
       const tasks = await api("/api/monitor/tasks").then((data) => data.tasks || []);
       const task = tasks.find((item) => item.id === button.dataset.edit);
@@ -423,6 +433,7 @@ $("task-list").addEventListener("click", async (event) => {
     await loadTasks();
   } catch (error) {
     $("list-status").textContent = error.message;
+    button.disabled = false;
   }
 });
 
